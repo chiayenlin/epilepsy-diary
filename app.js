@@ -1,0 +1,624 @@
+'use strict';
+/*
+ * 癲癇日記（原型 v0.1）
+ * 原則：資料只存在使用者自己的瀏覽器（localStorage），不連任何伺服器；
+ *       只做「記錄與整理」，不做偵測、診斷、預測或用藥建議。
+ */
+
+const KEY = 'epdiary.v1';
+const SLOTS = ['早上', '中午', '晚上', '睡前'];
+const ER = '叫救護車 / 急診';
+
+// 選項：[儲存值, 顯示文字] 或單一字串（儲存值＝顯示文字）
+const OPT = {
+  dur: [['<1m', '不到 1 分鐘'], ['1-2m', '1–2 分鐘'], ['2-5m', '2–5 分鐘'], ['5m+', '超過 5 分鐘'], ['unk', '不清楚']],
+  aware: [['clear', '清楚，事後記得'], ['partial', '有點模糊'], ['lost', '叫不回應 / 完全不記得'], ['unk', '不確定']],
+  moves: ['全身抽搐', '單側手腳抽動', '身體僵硬', '發呆、愣住', '嘴巴咂動或手摸東西', '突然跌倒', '眼睛或頭轉向一邊', '說不出話', '沒有明顯動作'],
+  side: ['左邊', '右邊', '兩邊都有', '不確定'],
+  aura: ['沒有預感', '胃往上衝', '聞到怪味', '似曾相識感', '突然害怕或不安', '手腳發麻', '看到閃光或影像', '頭暈'],
+  triggers: ['睡眠不足', '忘記吃藥', '壓力大', '生病發燒', '喝酒', '月經期間', '閃爍的光', '不確定'],
+  after: ['很快恢復', '很累想睡', '頭痛', '意識混亂', '說話不清', '單側無力', '肌肉痠痛'],
+  events: ['咬到舌頭', '尿失禁', '跌倒受傷', ER],
+  yesno: [['yes', '有'], ['no', '沒有']],
+  daily: ['睡不好', '生病', '壓力大', '喝酒'],
+};
+// 選了這些就清掉同組其他選項（反之亦然）
+const EXCL = new Set(['沒有預感', '沒有明顯動作', '不確定']);
+
+/* ---------- 小工具 ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const pad = n => String(n).padStart(2, '0');
+const dkey = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseKey = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
+const sod = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+const toLocalInput = d => `${dkey(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const WD = '日一二三四五六';
+const fmtDT = ts => { const d = new Date(ts); return `${d.getMonth() + 1}/${d.getDate()}（${WD[d.getDay()]}）${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const fmtDate = d => `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+const lab = (g, k) => { const o = OPT[g].find(x => Array.isArray(x) ? x[0] === k : x === k); return o ? (Array.isArray(o) ? o[1] : o) : ''; };
+const cnt = s => Math.max(1, Number(s.cluster) || 1);
+const byTimeDesc = () => [...S.seizures].sort((a, b) => b.ts.localeCompare(a.ts));
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 2200);
+}
+
+/* ---------- 儲存 ---------- */
+function blank() {
+  return { version: 1, seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: false } };
+}
+function load() {
+  try {
+    const s = JSON.parse(localStorage.getItem(KEY));
+    if (s && s.version === 1) return Object.assign(blank(), s, { settings: Object.assign(blank().settings, s.settings) });
+  } catch (e) { /* 讀不到就用空白資料 */ }
+  return blank();
+}
+let S = load();
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(S)); return true; }
+  catch (e) { toast('儲存失敗：瀏覽器空間不足或被限制'); return false; }
+}
+
+/* ---------- 吃藥相關計算 ---------- */
+function medActiveOn(m, k) {
+  return m.start <= k && (!m.stopped || k < m.stopped);
+}
+function doseStat(k) {
+  // 回傳某天應吃幾次、實際打勾幾次
+  const rec = S.doses[k] || {};
+  let exp = 0, got = 0;
+  for (const m of S.meds) {
+    if (!medActiveOn(m, k)) continue;
+    for (const sl of m.slots) { exp++; if (rec[`${m.id}|${sl}`]) got++; }
+  }
+  return { exp, got };
+}
+
+/* ---------- 共用片段 ---------- */
+function doseList(k, onMedsPage = false) {
+  const meds = S.meds.filter(m => medActiveOn(m, k));
+  if (!meds.length) {
+    if (onMedsPage) return `<p class="muted small">${S.meds.length ? '這一天沒有在吃的藥。' : '請先在下方新增要吃的藥。'}</p>`;
+    return `<p class="muted small">還沒有設定要吃的藥。<a href="#meds">到「吃藥」頁新增</a></p>`;
+  }
+  const rec = S.doses[k] || {};
+  let h = '<div class="dose-list">';
+  for (const sl of SLOTS) for (const m of meds) {
+    if (!m.slots.includes(sl)) continue;
+    const key = `${m.id}|${sl}`, on = !!rec[key];
+    h += `<button class="dose" type="button" data-dose="${esc(key)}" data-date="${k}" aria-pressed="${on}">
+      <span class="box">${on ? '✓' : ''}</span><span><b>${esc(m.name)}</b> ${esc(m.dose)}</span><span class="slot">${sl}</span></button>`;
+  }
+  return h + '</div>';
+}
+function dailyOpts() { return OPT.daily.concat(S.settings.menses ? ['月經來潮'] : []); }
+function dailyChips(k) {
+  const on = S.daily[k] || [];
+  return `<div class="chips">${dailyOpts().map(o =>
+    `<button type="button" class="chip" data-daily="${esc(o)}" data-date="${k}" aria-pressed="${on.includes(o)}">${esc(o)}</button>`).join('')}</div>`;
+}
+
+/* ---------- 首頁 ---------- */
+function viewHome() {
+  const now = new Date(), today = dkey(now);
+  const list = byTimeDesc();
+  const last = list[0];
+  const since = last ? Math.round((sod(now) - sod(new Date(last.ts))) / 864e5) : null;
+  const from = addDays(sod(now), -29);
+  const c30 = list.filter(s => new Date(s.ts) >= from).reduce((a, s) => a + cnt(s), 0);
+  return `
+  <a class="big-btn" href="#new">＋ 記錄一次發作</a>
+  <div class="stats">
+    <div class="stat"><div class="num">${since === null ? '—' : since}</div><div class="lbl">${since === null ? '還沒有發作紀錄' : '距離上次發作（天）'}</div></div>
+    <div class="stat"><div class="num">${c30}</div><div class="lbl">最近 30 天發作次數</div></div>
+  </div>
+  <section class="card"><h2>今天的藥</h2>${doseList(today)}</section>
+  <section class="card"><h2>今天的狀況</h2>
+    <p class="small muted" style="margin:-4px 0 10px">有的話點一下，回診時比較看得出和發作的關係</p>${dailyChips(today)}</section>
+  <section class="card tip"><h2>身旁的人看到發作時</h2><ul>
+    <li>保持冷靜，看一下時間</li>
+    <li>移開旁邊危險的東西，頭下面墊軟的</li>
+    <li>讓他側躺；不要塞東西到嘴裡，不要用力壓住</li>
+    <li><b>超過 5 分鐘，或一次接一次都沒醒來，請打 119</b></li>
+    <li>方便的話，用手機錄下過程給醫師看</li>
+  </ul></section>`;
+}
+
+/* ---------- 紀錄列表 ---------- */
+function viewLog() {
+  const list = byTimeDesc();
+  if (!list.length) return `<h1>發作紀錄</h1><div class="empty">還沒有紀錄。<br><br><a class="btn primary" href="#new">＋ 記錄一次發作</a></div>`;
+  let h = '<h1>發作紀錄</h1>', cur = '';
+  for (const s of list) {
+    const d = new Date(s.ts), m = `${d.getFullYear()} 年 ${d.getMonth() + 1} 月`;
+    if (m !== cur) { h += `<div class="month-h">${m}</div>`; cur = m; }
+    const bits = [lab('dur', s.dur), ...(s.moves || [])].filter(Boolean).join('、');
+    const tags = [
+      cnt(s) > 1 ? `<span class="tag">連續 ${cnt(s)} 次</span>` : '',
+      s.dur === '5m+' ? '<span class="tag red">超過 5 分鐘</span>' : '',
+      (s.events || []).includes(ER) ? '<span class="tag red">急診</span>' : '',
+      s.video === 'yes' ? '<span class="tag">有錄影</span>' : '',
+    ].join('');
+    h += `<a class="entry" href="#edit/${s.id}"><div class="when">${fmtDT(s.ts)}</div>
+      <div class="what">${esc(bits) || '（未填細節）'}</div>${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}</a>`;
+  }
+  return h;
+}
+
+/* ---------- 發作紀錄表單 ---------- */
+let draft = null;
+function chipQ(title, g, opts, multi, hint = '') {
+  const v = draft[g];
+  const items = opts.map(o => {
+    const [k, l] = Array.isArray(o) ? o : [o, o];
+    const on = multi ? v.includes(k) : v === k;
+    return `<button type="button" class="chip" data-chip="${g}" data-k="${esc(k)}" data-multi="${multi ? 1 : 0}" aria-pressed="${on}">${esc(l)}</button>`;
+  }).join('');
+  return `<div class="q"><span class="qt">${title}</span>${hint ? `<div class="qh">${hint}</div>` : ''}
+    <div class="chips" role="group" aria-label="${esc(title)}">${items}</div></div>`;
+}
+function viewForm(id) {
+  const ex = id ? S.seizures.find(s => s.id === id) : null;
+  if (id && !ex) return `<div class="empty">找不到這筆紀錄。<br><a href="#log">回到紀錄</a></div>`;
+  draft = ex ? JSON.parse(JSON.stringify(ex)) : {
+    id: null, ts: toLocalInput(new Date()), dur: null, aware: null, moves: [], side: null, aura: [],
+    triggers: [], after: [], events: [], rescue: null, video: null, cluster: 1, note: '',
+  };
+  return `
+  <h1>${ex ? '修改發作紀錄' : '記錄一次發作'}</h1>
+  <p class="muted small" style="margin-top:-6px">不確定的可以先跳過，之後再補。家人或目擊者也可以幫忙填。</p>
+  <div class="card">
+    <div class="q"><label class="qt" for="f-ts">什麼時候開始？</label><input type="datetime-local" id="f-ts" value="${esc(draft.ts)}"></div>
+    ${chipQ('大概多久？', 'dur', OPT.dur, false)}
+    <div class="q"><span class="qt">這次連續發作了幾次？</span>
+      <div class="qh">中間沒有完全醒來、或很快又再發作，算在同一次</div>
+      <div class="stepper"><button type="button" data-act="minus" aria-label="減少">−</button>
+      <output id="f-cluster">${cnt(draft)}</output><button type="button" data-act="plus" aria-label="增加">＋</button><span>次</span></div></div>
+  </div>
+  <div class="card"><h2>發作時的樣子</h2>
+    ${chipQ('當時意識清楚嗎？', 'aware', OPT.aware, false)}
+    ${chipQ('看到哪些動作？', 'moves', OPT.moves, true, '可以複選')}
+    ${chipQ('如果偏向一邊，是哪一邊？', 'side', OPT.side, false)}
+    ${chipQ('發作前有沒有預感？', 'aura', OPT.aura, true, '可以複選')}
+  </div>
+  <div class="card"><h2>前後的狀況</h2>
+    ${chipQ('可能的原因', 'triggers', OPT.triggers, true, '可以複選')}
+    ${chipQ('發作後', 'after', OPT.after, true, '可以複選')}
+    ${chipQ('有沒有發生這些事？', 'events', OPT.events, true, '可以複選')}
+    ${chipQ('有用急救藥嗎？', 'rescue', OPT.yesno, false)}
+    ${chipQ('有錄影嗎？', 'video', OPT.yesno, false, '影片留在手機相簿就好，回診時直接給醫師看')}
+  </div>
+  <div class="card"><div class="q" style="margin:0"><label class="qt" for="f-note">其他想跟醫師說的</label>
+    <textarea id="f-note" placeholder="例如：當時在做什麼、誰看到的">${esc(draft.note)}</textarea></div></div>
+  <div class="sticky-actions"><a class="btn" href="#${ex ? 'log' : 'home'}">取消</a><button type="button" class="btn primary" data-act="save">儲存</button></div>
+  ${ex ? '<button type="button" class="btn danger block" data-act="del" style="margin-top:8px">刪除這筆紀錄</button>' : ''}`;
+}
+function onChip(btn) {
+  const g = btn.dataset.chip, k = btn.dataset.k, multi = btn.dataset.multi === '1';
+  if (multi) {
+    let arr = draft[g];
+    if (arr.includes(k)) arr = arr.filter(x => x !== k);
+    else if (EXCL.has(k)) arr = [k];
+    else arr = arr.filter(x => !EXCL.has(x)).concat(k);
+    draft[g] = arr;
+  } else {
+    draft[g] = draft[g] === k ? null : k;
+  }
+  $$(`[data-chip="${g}"]`).forEach(b => {
+    b.setAttribute('aria-pressed', String(multi ? draft[g].includes(b.dataset.k) : draft[g] === b.dataset.k));
+  });
+}
+function saveSeizure() {
+  const ts = $('#f-ts').value;
+  if (!ts) { toast('請填發作時間'); $('#f-ts').focus(); return; }
+  if (new Date(ts) > new Date(Date.now() + 10 * 60e3)) { toast('時間比現在還晚，請再確認'); return; }
+  draft.ts = ts;
+  draft.note = $('#f-note').value.trim();
+  if (draft.id) {
+    const i = S.seizures.findIndex(s => s.id === draft.id);
+    S.seizures[i] = draft;
+  } else {
+    draft.id = uid();
+    S.seizures.push(draft);
+  }
+  if (save()) { toast('已儲存'); location.hash = '#log'; }
+}
+
+/* ---------- 吃藥 ---------- */
+let medDraft = { id: null, name: '', dose: '', slots: [] };
+let medsDate = null;
+function viewMeds() {
+  const today = dkey(new Date());
+  const k = medsDate || today;
+  const active = S.meds.filter(m => !m.stopped);
+  const stopped = S.meds.filter(m => m.stopped);
+  const medRow = m => `<div class="row" style="padding:10px 0;border-bottom:1px solid var(--line)">
+      <div class="grow"><b>${esc(m.name)}</b> ${esc(m.dose)}<div class="small muted">${m.slots.join('、')}・${m.start.replace(/-/g, '/')} 開始${m.stopped ? `・${m.stopped.replace(/-/g, '/')} 停用` : ''}</div></div>
+      ${m.stopped
+        ? `<button type="button" class="btn" data-act="resume-med" data-id="${m.id}">恢復</button>`
+        : `<button type="button" class="btn" data-act="edit-med" data-id="${m.id}">修改</button>
+           <button type="button" class="btn" data-act="stop-med" data-id="${m.id}">停用</button>`}
+    </div>`;
+  // 最近 7 天打卡狀況
+  const days = Array.from({ length: 7 }, (_, i) => addDays(sod(new Date()), i - 6));
+  const week = active.length ? `<div style="overflow-x:auto"><table style="font-size:14px"><tr><th></th>${days.map(d => `<th style="text-align:center;padding:6px 2px">${WD[d.getDay()]}<br>${d.getDate()}</th>`).join('')}</tr>
+    ${active.map(m => `<tr><td>${esc(m.name)}</td>${days.map(d => {
+      const dk = dkey(d);
+      if (!medActiveOn(m, dk)) return '<td style="text-align:center" class="muted">·</td>';
+      const rec = S.doses[dk] || {};
+      const got = m.slots.filter(sl => rec[`${m.id}|${sl}`]).length;
+      const ok = got === m.slots.length;
+      return `<td style="text-align:center;padding:8px 2px;color:${ok ? 'var(--primary)' : 'var(--danger)'};font-weight:700">${got}/${m.slots.length}</td>`;
+    }).join('')}</tr>`).join('')}</table></div>` : '<p class="muted small">新增藥物後會顯示</p>';
+
+  return `
+  <h1>吃藥</h1>
+  <section class="card"><h2>打勾記錄</h2>
+    <div class="q"><label class="qt small" for="m-date">日期（可以補記前幾天）</label>
+      <input type="date" id="m-date" value="${k}" max="${today}"></div>
+    ${doseList(k, true)}
+  </section>
+  <section class="card"><h2>最近 7 天</h2>${week}</section>
+  <section class="card"><h2>${medDraft.id ? '修改藥物' : '新增藥物'}</h2>
+    <div class="q"><label class="qt" for="m-name">藥名</label><input type="text" id="m-name" value="${esc(medDraft.name)}" placeholder="例如：Keppra（優閒）"></div>
+    <div class="q"><label class="qt" for="m-dose">每次吃多少</label><input type="text" id="m-dose" value="${esc(medDraft.dose)}" placeholder="例如：500 mg 一顆"></div>
+    <div class="q"><label class="qt" for="m-start">從哪一天開始吃</label><input type="date" id="m-start" value="${esc(medDraft.start || today)}" max="${today}"></div>
+    <div class="q"><span class="qt">什麼時候吃？</span><div class="chips">${SLOTS.map(sl =>
+      `<button type="button" class="chip" data-slot="${sl}" aria-pressed="${medDraft.slots.includes(sl)}">${sl}</button>`).join('')}</div></div>
+    <div class="row">${medDraft.id ? '<button type="button" class="btn" data-act="cancel-med">取消</button>' : ''}
+      <button type="button" class="btn primary grow" data-act="save-med">${medDraft.id ? '儲存修改' : '加入'}</button></div>
+    <p class="small muted" style="margin:10px 0 0">醫師調整劑量時，建議把舊的「停用」、再新增一筆，回診時才看得出變化。</p>
+  </section>
+  <section class="card"><h2>目前在吃</h2>${active.length ? active.map(medRow).join('') : '<p class="muted small">還沒有</p>'}</section>
+  ${stopped.length ? `<section class="card"><h2>已停用</h2>${stopped.map(medRow).join('')}</section>` : ''}`;
+}
+function saveMed() {
+  const name = $('#m-name').value.trim(), dose = $('#m-dose').value.trim();
+  if (!name) { toast('請填藥名'); $('#m-name').focus(); return; }
+  if (!medDraft.slots.length) { toast('請選什麼時候吃'); return; }
+  const today = dkey(new Date());
+  const start = $('#m-start').value && $('#m-start').value <= today ? $('#m-start').value : today;
+  const slots = SLOTS.filter(s => medDraft.slots.includes(s));
+  if (medDraft.id) {
+    const m = S.meds.find(x => x.id === medDraft.id);
+    Object.assign(m, { name, dose, slots, start });
+  } else {
+    S.meds.push({ id: uid(), name, dose, slots, start, stopped: null });
+  }
+  medDraft = { id: null, name: '', dose: '', slots: [], start: null };
+  if (save()) { toast('已儲存'); render(); }
+}
+
+/* ---------- 回診摘要 ---------- */
+let range = 3; // 月
+function tally(arrs) {
+  const m = new Map();
+  arrs.flat().filter(Boolean).forEach(k => m.set(k, (m.get(k) || 0) + 1));
+  return [...m.entries()].sort((a, b) => b[1] - a[1]);
+}
+function tallyBlock(title, rows, unit = '次') {
+  if (!rows.length) return '';
+  return `<div style="margin-top:12px"><div class="small muted" style="font-weight:700">${title}</div>
+    <div class="kv">${rows.map(([k, n]) => `<div>${esc(k)}</div><div>${n} ${unit}</div>`).join('')}</div></div>`;
+}
+function monthBars(start, end, list) {
+  const months = [];
+  for (let d = new Date(start.getFullYear(), start.getMonth(), 1); d <= end; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) {
+    months.push({ y: d.getFullYear(), m: d.getMonth(), n: 0 });
+  }
+  list.forEach(s => {
+    const x = new Date(s.ts), it = months.find(o => o.y === x.getFullYear() && o.m === x.getMonth());
+    if (it) it.n += cnt(s);
+  });
+  const max = Math.max(1, ...months.map(o => o.n));
+  const bw = 34, gap = 14, H = 150, top = 22, bottom = 26, left = 8;
+  const W = left * 2 + months.length * (bw + gap) - gap;
+  let g = `<line x1="0" x2="${W}" y1="${H - bottom}" y2="${H - bottom}" stroke="#d5dde2"/>`;
+  months.forEach((o, i) => {
+    const x = left + i * (bw + gap), h = (o.n / max) * (H - top - bottom), y = H - bottom - h;
+    g += `<rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="5" fill="#2a9d8f"><title>${o.m + 1} 月：${o.n} 次</title></rect>
+      <text x="${x + bw / 2}" y="${y - 6}" text-anchor="middle" font-size="13" font-weight="700" fill="#1c2830">${o.n}</text>
+      <text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle" font-size="12" fill="#5d6b75">${o.m + 1}月</text>`;
+  });
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.5)}px" role="img" aria-label="每月發作次數">${g}</svg>`;
+}
+function heatmap(start, end, byDay) {
+  const s0 = addDays(start, -start.getDay());
+  const weeks = Math.ceil((Math.round((end - s0) / 864e5) + 1) / 7);
+  const c = 13, gp = 3, left = 20, top = 18;
+  const W = left + weeks * (c + gp) + 14, H = top + 7 * (c + gp);
+  const col = n => n === 0 ? '#eef2f4' : n === 1 ? '#9ed8d0' : n === 2 ? '#2a9d8f' : '#0b5b55';
+  let g = '', lastW = -9;
+  ['一', '三', '五'].forEach((t, i) => { g += `<text x="0" y="${top + (i * 2 + 1) * (c + gp) + 11}" font-size="11" fill="#5d6b75">${t}</text>`; });
+  for (let w = 0; w < weeks; w++) {
+    // 月份標籤：標在「含每月 1 號」的那一週；第一週標起始月；太擠就略過
+    let lbl = null;
+    for (let r = 0; r < 7; r++) {
+      const d = addDays(s0, w * 7 + r);
+      if (d >= start && d <= end && (d.getDate() === 1 || (w === 0 && lbl === null))) lbl = d.getMonth() + 1;
+    }
+    if (lbl !== null && w - lastW >= 3) {
+      g += `<text x="${left + w * (c + gp)}" y="12" font-size="11" fill="#5d6b75">${lbl}月</text>`;
+      lastW = w;
+    }
+    for (let r = 0; r < 7; r++) {
+      const d = addDays(s0, w * 7 + r);
+      if (d < start || d > end) continue;
+      const n = byDay[dkey(d)] || 0;
+      g += `<rect x="${left + w * (c + gp)}" y="${top + r * (c + gp)}" width="${c}" height="${c}" rx="3" fill="${col(n)}"><title>${fmtDate(d)}：${n} 次</title></rect>`;
+    }
+  }
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.6)}px" role="img" aria-label="每日發作月曆">${g}</svg>
+    <div class="legend"><span><i style="background:#eef2f4"></i>沒有</span><span><i style="background:#9ed8d0"></i>1 次</span><span><i style="background:#2a9d8f"></i>2 次</span><span><i style="background:#0b5b55"></i>3 次以上</span></div>`;
+}
+function viewSummary() {
+  const end = sod(new Date());
+  const start = new Date(end.getFullYear(), end.getMonth() - range, end.getDate() + 1);
+  const endX = addDays(end, 1);
+  const list = S.seizures.filter(s => { const d = new Date(s.ts); return d >= start && d < endX; })
+    .sort((a, b) => a.ts.localeCompare(b.ts));
+  const total = list.reduce((a, s) => a + cnt(s), 0);
+  const byDay = {};
+  list.forEach(s => { const k = dkey(new Date(s.ts)); byDay[k] = (byDay[k] || 0) + cnt(s); });
+  const nDays = Math.round((endX - start) / 864e5);
+
+  // 最長無發作期間
+  let prev = start, longest = 0;
+  for (const k of Object.keys(byDay).sort()) { const d = parseKey(k); longest = Math.max(longest, Math.round((d - prev) / 864e5)); prev = addDays(d, 1); }
+  longest = Math.max(longest, Math.round((endX - prev) / 864e5));
+
+  // 服藥：只有在這段期間有打過勾才計算，避免沒用打卡功能被算成全漏
+  let exp = 0, got = 0, used = false;
+  for (let d = new Date(start); d < endX; d = addDays(d, 1)) {
+    const k = dkey(d), st = doseStat(k);
+    exp += st.exp; got += st.got;
+    if (S.doses[k] && Object.values(S.doses[k]).some(Boolean)) used = true;
+  }
+  const seizureDays = Object.keys(byDay);
+  const missedNear = used ? seizureDays.filter(k => {
+    const d = parseKey(k);
+    return [d, addDays(d, -1)].some(x => { const st = doseStat(dkey(x)); return st.got < st.exp; });
+  }).length : null;
+  const flagsNear = tally(seizureDays.map(k => {
+    const d = parseKey(k);
+    return [...new Set([...(S.daily[k] || []), ...(S.daily[dkey(addDays(d, -1))] || [])])];
+  }));
+
+  const long5 = list.filter(s => s.dur === '5m+').length;
+  const er = list.filter(s => (s.events || []).includes(ER)).length;
+  const rescue = list.filter(s => s.rescue === 'yes').length;
+  const meds = S.meds.filter(m => m.start < dkey(endX) && (!m.stopped || m.stopped > dkey(start)));
+
+  const rows = list.slice().reverse().map(s => {
+    const desc = [lab('aware', s.aware), ...(s.moves || []), s.side && s.side !== '不確定' ? `偏${s.side}` : ''].filter(Boolean).join('、');
+    const extra = [...(s.aura || []).filter(x => x !== '沒有預感').map(x => `預感：${x}`), ...(s.events || []), s.rescue === 'yes' ? '用急救藥' : '', s.note].filter(Boolean).join('；');
+    return `<tr><td style="white-space:nowrap">${fmtDT(s.ts)}${cnt(s) > 1 ? `<br><span class="tag">連續 ${cnt(s)} 次</span>` : ''}</td>
+      <td style="white-space:nowrap">${esc(lab('dur', s.dur) || '—')}</td><td>${esc(desc || '—')}${extra ? `<div class="small muted">${esc(extra)}</div>` : ''}</td></tr>`;
+  }).join('');
+
+  return `
+  <h1 class="no-print">回診摘要</h1>
+  <div class="seg no-print">${[1, 3, 6, 12].map(n =>
+    `<button type="button" class="chip" data-range="${n}" aria-pressed="${range === n}">近 ${n} 個月</button>`).join('')}</div>
+
+  <section class="card">
+    <h2>癲癇日記・回診摘要${S.settings.nickname ? `（${esc(S.settings.nickname)}）` : ''}</h2>
+    <div class="small muted">期間 ${fmtDate(start)} – ${fmtDate(end)}（${nDays} 天）・產生於 ${fmtDate(new Date())}</div>
+    <div class="kv" style="margin-top:12px">
+      <div>發作總次數</div><div>${total} 次</div>
+      <div>有發作的天數</div><div>${seizureDays.length} 天</div>
+      <div>最長沒有發作</div><div>${longest} 天</div>
+      <div>超過 5 分鐘</div><div>${long5} 次</div>
+      <div>用急救藥</div><div>${rescue} 次</div>
+      <div>叫救護車 / 急診</div><div>${er} 次</div>
+      <div>服藥打勾率</div><div>${used && exp ? Math.round(got / exp * 100) + '%' : '未使用打卡'}</div>
+      ${missedNear !== null ? `<div>發作當天或前一天有漏藥</div><div>${missedNear} / ${seizureDays.length} 天</div>` : ''}
+    </div>
+  </section>
+
+  <section class="card"><h2>每月次數</h2>${monthBars(start, end, list)}</section>
+  <section class="card"><h2>每日月曆</h2>${heatmap(start, end, byDay)}</section>
+
+  ${list.length ? `<section class="card"><h2>常見的樣子與誘因</h2>
+    ${tallyBlock('意識', tally(list.map(s => lab('aware', s.aware))))}
+    ${tallyBlock('動作', tally(list.map(s => s.moves)))}
+    ${tallyBlock('預感', tally(list.map(s => s.aura)))}
+    ${tallyBlock('自己認為的原因', tally(list.map(s => s.triggers)))}
+    ${tallyBlock('發作當天或前一天的狀況', flagsNear, '天')}
+    ${tallyBlock('發作後', tally(list.map(s => s.after)))}
+  </section>` : ''}
+
+  <section class="card"><h2>這段期間的藥物</h2>${meds.length ? `<table><tr><th>藥名</th><th>劑量</th><th>時間</th><th>期間</th></tr>
+    ${meds.map(m => `<tr><td>${esc(m.name)}</td><td>${esc(m.dose)}</td><td>${m.slots.join('、')}</td><td class="small">${m.start.replace(/-/g, '/')} 起${m.stopped ? `<br>${m.stopped.replace(/-/g, '/')} 停` : ''}</td></tr>`).join('')}</table>`
+    : '<p class="muted small">沒有藥物紀錄</p>'}</section>
+
+  <section class="card"><h2>每次發作明細</h2>${rows ? `<table><tr><th>時間</th><th>長度</th><th>樣子</th></tr>${rows}</table>` : '<p class="muted small">這段期間沒有發作紀錄</p>'}</section>
+
+  <p class="small muted">本摘要由病人或家屬自行記錄，僅供就診時參考，不是醫療診斷。</p>
+  <div class="row no-print"><button type="button" class="btn primary grow" data-act="print">列印 / 存成 PDF</button></div>`;
+}
+
+/* ---------- 設定 ---------- */
+function viewSettings() {
+  return `
+  <h1>設定</h1>
+  <section class="card"><h2>個人</h2>
+    <div class="q"><label class="qt" for="s-nick">稱呼（只會出現在回診摘要上，可留空）</label>
+      <input type="text" id="s-nick" value="${esc(S.settings.nickname)}" placeholder="例如：小明"></div>
+    <div class="q" style="margin:0"><span class="qt">要記錄月經嗎？</span>
+      <div class="qh">打開後，首頁「今天的狀況」會多一個「月經來潮」，可以看出發作和週期的關係</div>
+      <div class="chips"><button type="button" class="chip" data-act="menses" aria-pressed="${S.settings.menses}">記錄月經</button></div></div>
+  </section>
+  <section class="card"><h2>備份與匯出</h2>
+    <p class="small muted" style="margin-top:-4px">資料只存在這支手機的瀏覽器裡。換手機、清除瀏覽器資料之前，請先備份。</p>
+    <div class="row">
+      <button type="button" class="btn grow" data-act="export-json">下載備份檔</button>
+      <button type="button" class="btn grow" data-act="export-csv">匯出 Excel 用表格</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label class="btn grow" for="s-import">從備份檔還原</label>
+      <input type="file" id="s-import" accept="application/json,.json" hidden>
+    </div>
+  </section>
+  <section class="card"><h2>關於這個工具</h2>
+    <p class="small">這是幫助你記錄發作與吃藥情形的個人日記，回診時讓醫師更快了解你的狀況。</p>
+    <p class="small">它<b>不會</b>判斷發作類型、不會偵測或預測發作，也不提供用藥建議；身體有任何狀況請以醫師的判斷為準。</p>
+    <p class="small">你的資料<b>不會上傳</b>到任何地方，開發者也看不到。只有你自己選擇下載或列印時，資料才會離開這支手機。</p>
+  </section>
+  <section class="card"><h2>清除資料</h2>
+    <button type="button" class="btn danger block" data-act="wipe">刪除這支手機上的全部紀錄</button>
+  </section>
+  <p class="small muted" style="text-align:center">原型 v0.1</p>`;
+}
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function exportCSV() {
+  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const head = ['開始時間', '長度', '連續次數', '意識', '動作', '偏側', '預感', '可能原因', '發作後', '事件', '急救藥', '錄影', '備註'];
+  const lines = [...S.seizures].sort((a, b) => a.ts.localeCompare(b.ts)).map(s => [
+    s.ts.replace('T', ' '), lab('dur', s.dur), cnt(s), lab('aware', s.aware), (s.moves || []).join('、'), s.side || '',
+    (s.aura || []).join('、'), (s.triggers || []).join('、'), (s.after || []).join('、'), (s.events || []).join('、'),
+    lab('yesno', s.rescue), lab('yesno', s.video), s.note,
+  ].map(q).join(','));
+  // 加 BOM，Excel 開中文才不會亂碼
+  download(`癲癇日記_${dkey(new Date())}.csv`, '﻿' + [head.map(q).join(','), ...lines].join('\r\n'), 'text/csv;charset=utf-8');
+}
+function importJSON(file) {
+  const r = new FileReader();
+  r.onload = () => {
+    try {
+      const d = JSON.parse(r.result);
+      if (!d || d.version !== 1 || !Array.isArray(d.seizures)) throw new Error('格式不符');
+      if (!confirm(`備份檔有 ${d.seizures.length} 筆發作紀錄。\n還原會取代目前手機上的資料，確定嗎？`)) return;
+      S = Object.assign(blank(), d, { settings: Object.assign(blank().settings, d.settings, { agreed: true }) });
+      if (save()) { toast('已還原'); render(); }
+    } catch (e) { toast('這不是有效的備份檔'); }
+  };
+  r.readAsText(file);
+}
+
+/* ---------- 首次使用說明 ---------- */
+function welcome() {
+  if (S.settings.agreed) return;
+  const el = document.createElement('div');
+  el.className = 'overlay';
+  el.innerHTML = `<div class="card" role="dialog" aria-modal="true" aria-labelledby="w-t">
+    <h2 id="w-t" style="font-size:22px">歡迎使用癲癇日記</h2>
+    <p>用來記錄每次發作的樣子、吃藥情形，回診時一鍵整理給醫師看。</p>
+    <p class="small"><b>資料只存在這支手機</b>，不會上傳，也不需要註冊。</p>
+    <p class="small">這是記錄工具，不會判斷發作類型、不會預測發作，也不提供醫療建議。緊急狀況請打 119。</p>
+    <button type="button" class="btn primary block" data-act="agree">我了解，開始使用</button></div>`;
+  document.body.appendChild(el);
+}
+
+/* ---------- 路由與事件 ---------- */
+function render() {
+  const [name, arg] = (location.hash.slice(1) || 'home').split('/');
+  const views = { home: viewHome, log: viewLog, meds: viewMeds, summary: viewSummary, settings: viewSettings };
+  const main = $('#main');
+  main.innerHTML = (name === 'new' || name === 'edit') ? viewForm(name === 'edit' ? arg : null) : (views[name] || viewHome)();
+  const navKey = name === 'edit' ? 'log' : name === 'new' ? 'home' : (views[name] ? name : 'home');
+  $$('.nav a').forEach(a => a.classList.toggle('on', a.dataset.v === navKey));
+}
+window.addEventListener('hashchange', () => {
+  if (!location.hash.startsWith('#meds')) medDraft = { id: null, name: '', dose: '', slots: [] };
+  render();
+  window.scrollTo(0, 0);
+});
+
+document.addEventListener('click', e => {
+  const t = e.target.closest('button, [data-act]');
+  if (!t) return;
+  if (t.dataset.chip) return onChip(t);
+
+  if (t.dataset.dose) {
+    const k = t.dataset.date, rec = S.doses[k] = S.doses[k] || {};
+    if (rec[t.dataset.dose]) delete rec[t.dataset.dose]; else rec[t.dataset.dose] = true;
+    save();
+    const on = !!rec[t.dataset.dose];
+    t.setAttribute('aria-pressed', String(on));
+    t.querySelector('.box').textContent = on ? '✓' : '';
+    if (location.hash.startsWith('#meds')) render();
+    return;
+  }
+  if (t.dataset.daily) {
+    const k = t.dataset.date, v = t.dataset.daily, arr = S.daily[k] || [];
+    S.daily[k] = arr.includes(v) ? arr.filter(x => x !== v) : arr.concat(v);
+    if (!S.daily[k].length) delete S.daily[k];
+    save();
+    t.setAttribute('aria-pressed', String((S.daily[k] || []).includes(v)));
+    return;
+  }
+  if (t.dataset.slot) {
+    const sl = t.dataset.slot;
+    medDraft.name = $('#m-name').value; medDraft.dose = $('#m-dose').value; medDraft.start = $('#m-start').value;
+    medDraft.slots =medDraft.slots.includes(sl) ? medDraft.slots.filter(x => x !== sl) : medDraft.slots.concat(sl);
+    t.setAttribute('aria-pressed', String(medDraft.slots.includes(sl)));
+    return;
+  }
+  if (t.dataset.range) { range = Number(t.dataset.range); render(); return; }
+
+  const id = t.dataset.id;
+  switch (t.dataset.act) {
+    case 'plus': draft.cluster = Math.min(50, cnt(draft) + 1); $('#f-cluster').textContent = draft.cluster; break;
+    case 'minus': draft.cluster = Math.max(1, cnt(draft) - 1); $('#f-cluster').textContent = draft.cluster; break;
+    case 'save': saveSeizure(); break;
+    case 'del':
+      if (confirm('確定要刪除這筆發作紀錄嗎？刪除後無法復原。')) {
+        S.seizures = S.seizures.filter(s => s.id !== draft.id); save(); toast('已刪除'); location.hash = '#log';
+      }
+      break;
+    case 'save-med': saveMed(); break;
+    case 'edit-med': { const m = S.meds.find(x => x.id === id); medDraft = { id, name: m.name, dose: m.dose, slots: [...m.slots], start: m.start }; render(); $('#m-name').scrollIntoView({ block: 'center' }); break; }
+    case 'cancel-med': medDraft = { id: null, name: '', dose: '', slots: [] }; render(); break;
+    case 'stop-med': {
+      const m = S.meds.find(x => x.id === id);
+      if (confirm(`停用「${m.name}」？\n過去的打卡紀錄會保留，之後不會再出現在打勾清單。`)) {
+        // 今天才新增又停用，視為輸入錯誤直接移除
+        if (m.start === dkey(new Date())) S.meds = S.meds.filter(x => x.id !== id);
+        else m.stopped = dkey(new Date());
+        save(); render();
+      }
+      break;
+    }
+    case 'resume-med': { const m = S.meds.find(x => x.id === id); m.stopped = null; save(); render(); break; }
+    case 'print': window.print(); break;
+    case 'menses': S.settings.menses = !S.settings.menses; save(); t.setAttribute('aria-pressed', String(S.settings.menses)); break;
+    case 'export-json': download(`癲癇日記備份_${dkey(new Date())}.json`, JSON.stringify(S, null, 2), 'application/json'); break;
+    case 'export-csv': exportCSV(); break;
+    case 'wipe':
+      if (confirm('確定要刪除這支手機上的全部紀錄嗎？') && confirm('再確認一次：刪除後無法復原。建議先下載備份檔。')) {
+        S = blank(); S.settings.agreed = true; save(); toast('已全部刪除'); location.hash = '#home'; render();
+      }
+      break;
+    case 'agree': S.settings.agreed = true; save(); t.closest('.overlay').remove(); break;
+  }
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'm-date') {
+    medsDate = e.target.value || null;
+    Object.assign(medDraft, { name: $('#m-name').value, dose: $('#m-dose').value, start: $('#m-start').value });
+    render();
+  }
+  if (e.target.id === 's-nick') { S.settings.nickname = e.target.value.trim(); save(); toast('已儲存'); }
+  if (e.target.id === 's-import' && e.target.files[0]) { importJSON(e.target.files[0]); e.target.value = ''; }
+});
+
+render();
+welcome();
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}

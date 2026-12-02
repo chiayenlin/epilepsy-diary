@@ -1,0 +1,14 @@
+{
+  "name": "癲癇日記",
+  "short_name": "癲癇日記",
+  "description": "個人癲癇發作與服藥紀錄，資料只存在自己的手機。",
+  "lang": "zh-Hant-TW",
+  "start_url": "./#home",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
