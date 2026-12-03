@@ -15,6 +15,10 @@ const ER = '叫救護車 / 急診';
 // 選項：[儲存值, 顯示文字] 或單一字串（儲存值＝顯示文字）
 const OPT = {
   dur: [['<1m', '不到 1 分鐘'], ['1-2m', '1–2 分鐘'], ['2-5m', '2–5 分鐘'], ['5m+', '超過 5 分鐘'], ['unk', '不清楚']],
+  // ILAE 2025：consciousness = responsiveness（反應）＋ awareness（事後記得）；分開問，由醫師判讀
+  respond: [['yes', '有反應'], ['slow', '反應變慢或答非所問'], ['no', '叫不回應'], ['unk', '沒人叫他 / 不確定']],
+  recall: [['full', '記得'], ['part', '只記得一部分'], ['none', '完全不記得'], ['unk', '不確定']],
+  // 舊版單一題目，只用來顯示舊紀錄
   aware: [['clear', '清楚，事後記得'], ['partial', '有點模糊'], ['lost', '叫不回應 / 完全不記得'], ['unk', '不確定']],
   moves: ['全身抽搐', '單側手腳抽動', '身體僵硬', '發呆、愣住', '嘴巴咂動或手摸東西', '突然跌倒', '眼睛或頭轉向一邊', '說不出話', '沒有明顯動作'],
   side: ['左邊', '右邊', '兩邊都有', '不確定'],
@@ -278,7 +282,7 @@ function viewForm(id) {
   const ex = id ? S.seizures.find(s => s.id === id) : null;
   if (id && !ex) return `<div class="empty">找不到這筆紀錄。<br><a href="#log">回到紀錄</a></div>`;
   draft = ex ? JSON.parse(JSON.stringify(ex)) : {
-    id: null, type: null, ts: toLocalInput(new Date()), dur: null, aware: null, moves: [], side: null, aura: [],
+    id: null, type: null, ts: toLocalInput(new Date()), dur: null, respond: null, recall: null, moves: [], side: null, aura: [],
     triggers: [], after: [], events: [], rescue: null, video: null, cluster: 1, note: '',
   };
   return `
@@ -296,7 +300,9 @@ function viewForm(id) {
       <output id="f-cluster">${cnt(draft)}</output><button type="button" data-act="plus" aria-label="增加">＋</button><span>次</span></div></div>
   </div>
   <div class="card"><h2>發作時的樣子</h2>
-    ${chipQ('當時意識清楚嗎？', 'aware', OPT.aware, false)}
+    ${draft.aware ? `<div class="q"><span class="qt">意識（舊版題目）</span><div class="qh">這筆紀錄當時填的是「${esc(lab('aware', draft.aware))}」。可以照下面兩題重新填，比較精確。</div></div>` : ''}
+    ${chipQ('發作時叫他，有沒有反應？', 'respond', OPT.respond, false, '旁人看到的：叫名字、拍肩膀時能不能回應')}
+    ${chipQ('事後記得發作時發生的事嗎？', 'recall', OPT.recall, false, '本人回想：記不記得當時周圍發生什麼')}
     ${chipQ('看到哪些動作？', 'moves', OPT.moves, true, '可以複選')}
     ${chipQ('如果偏向一邊，是哪一邊？', 'side', OPT.side, false)}
     ${chipQ('發作前有沒有預感？', 'aura', OPT.aura, true, '可以複選')}
@@ -559,7 +565,9 @@ function viewSummary() {
 
   const rows = list.slice().reverse().map(s => {
     const ty = typeOf(s.type);
-    const desc = [ty ? `【${ty.name}】` : '', lab('aware', s.aware), ...(s.moves || []), s.side && s.side !== '不確定' ? `偏${s.side}` : ''].filter(Boolean).join('、');
+    const desc = [ty ? `【${ty.name}】` : '',
+      s.respond ? `反應：${lab('respond', s.respond)}` : '', s.recall ? `事後：${lab('recall', s.recall)}` : '',
+      s.aware && !s.respond && !s.recall ? lab('aware', s.aware) : '', ...(s.moves || []), s.side && s.side !== '不確定' ? `偏${s.side}` : ''].filter(Boolean).join('、');
     const extra = [...(s.aura || []).filter(x => x !== '沒有預感').map(x => `預感：${x}`), ...(s.events || []), s.rescue === 'yes' ? '用急救藥' : '', s.note].filter(Boolean).join('；');
     return `<tr><td style="white-space:nowrap">${fmtDT(s.ts)}${cnt(s) > 1 ? `<br><span class="tag">連續 ${cnt(s)} 次</span>` : ''}</td>
       <td style="white-space:nowrap">${esc(lab('dur', s.dur) || '—')}</td><td>${esc(desc || '—')}${extra ? `<div class="small muted">${esc(extra)}</div>` : ''}</td></tr>`;
@@ -590,7 +598,9 @@ function viewSummary() {
   <section class="card"><h2>每日月曆</h2>${heatmap(start, end, list)}</section>
 
   ${list.length ? `<section class="card"><h2>常見的樣子與誘因</h2>
-    ${tallyBlock('意識', tally(list.map(s => lab('aware', s.aware))))}
+    ${tallyBlock('叫他有沒有反應', tally(list.map(s => lab('respond', s.respond))))}
+    ${tallyBlock('事後記不記得', tally(list.map(s => lab('recall', s.recall))))}
+    ${tallyBlock('意識（舊版題目）', tally(list.filter(s => !s.respond && !s.recall).map(s => lab('aware', s.aware))))}
     ${tallyBlock('動作', tally(list.map(s => s.moves)))}
     ${tallyBlock('預感', tally(list.map(s => s.aura)))}
     ${tallyBlock('自己認為的原因', tally(list.map(s => s.triggers)))}
@@ -723,9 +733,9 @@ function download(name, text, type) {
 }
 function exportCSV() {
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const head = ['開始時間', '型態', '醫師的寫法', '長度', '連續次數', '意識', '動作', '偏側', '預感', '可能原因', '發作後', '事件', '急救藥', '錄影', '備註'];
+  const head = ['開始時間', '型態', '醫師的寫法', '長度', '連續次數', '叫他有沒有反應', '事後記不記得', '意識（舊版題目）', '動作', '偏側', '預感', '可能原因', '發作後', '事件', '急救藥', '錄影', '備註'];
   const lines = [...S.seizures].sort((a, b) => a.ts.localeCompare(b.ts)).map(s => [
-    s.ts.replace('T', ' '), (typeOf(s.type) || {}).name || '', (typeOf(s.type) || {}).clin || '', lab('dur', s.dur), cnt(s), lab('aware', s.aware), (s.moves || []).join('、'), s.side || '',
+    s.ts.replace('T', ' '), (typeOf(s.type) || {}).name || '', (typeOf(s.type) || {}).clin || '', lab('dur', s.dur), cnt(s), lab('respond', s.respond), lab('recall', s.recall), lab('aware', s.aware), (s.moves || []).join('、'), s.side || '',
     (s.aura || []).join('、'), (s.triggers || []).join('、'), (s.after || []).join('、'), (s.events || []).join('、'),
     lab('yesno', s.rescue), lab('yesno', s.video), s.note,
   ].map(q).join(','));
