@@ -25,6 +25,12 @@ const OPT = {
 // 選了這些就清掉同組其他選項（反之亦然）
 const EXCL = new Set(['沒有預感', '沒有明顯動作', '不確定']);
 
+// 發作型態：由病人與醫師一起設定，app 不自行判定。嚴重度愈高，圖上顏色愈深
+const SEV = [[3, '嚴重'], [2, '中等'], [1, '輕微']];
+const TYPE_PRESETS = [['只有預感、意識清楚', 1], ['發呆、叫不回應', 2], ['單側抽動', 2], ['全身抽搐', 3]];
+const RAMP = ['#0b3f3b', '#0f766e', '#2a9d8f', '#5fbfb2', '#a8ddd5'];
+const NOTYPE = '#c9d1d6';
+
 /* ---------- 小工具 ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -42,6 +48,18 @@ const fmtDate = d => `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDat
 const lab = (g, k) => { const o = OPT[g].find(x => Array.isArray(x) ? x[0] === k : x === k); return o ? (Array.isArray(o) ? o[1] : o) : ''; };
 const cnt = s => Math.max(1, Number(s.cluster) || 1);
 const byTimeDesc = () => [...S.seizures].sort((a, b) => b.ts.localeCompare(a.ts));
+// 依嚴重度由高到低排序（同嚴重度維持建立順序）
+const sortedTypes = () => [...S.types].sort((a, b) => b.sev - a.sev);
+const typeOf = id => S.types.find(t => t.id === id) || null;
+function typeColor(id) {
+  const list = sortedTypes(), i = list.findIndex(t => t.id === id), n = list.length;
+  if (i < 0) return NOTYPE;
+  // 依型態數平均分散在深→淺色階上，相鄰型態才看得出差別
+  const idx = n <= 1 ? 0 : n <= RAMP.length ? Math.round(i * (RAMP.length - 1) / (n - 1)) : Math.min(i, RAMP.length - 1);
+  return RAMP[idx];
+}
+const sevLabel = v => (SEV.find(x => x[0] === v) || [0, ''])[1];
+const dot = c => `<i class="dot" style="background:${c}"></i>`;
 
 function toast(msg) {
   const t = $('#toast');
@@ -53,7 +71,7 @@ function toast(msg) {
 
 /* ---------- 儲存 ---------- */
 function blank() {
-  return { version: 1, seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: false } };
+  return { version: 1, types: [], seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: false } };
 }
 function load() {
   try {
@@ -142,7 +160,9 @@ function viewLog() {
     const d = new Date(s.ts), m = `${d.getFullYear()} 年 ${d.getMonth() + 1} 月`;
     if (m !== cur) { h += `<div class="month-h">${m}</div>`; cur = m; }
     const bits = [lab('dur', s.dur), ...(s.moves || [])].filter(Boolean).join('、');
+    const ty = typeOf(s.type);
     const tags = [
+      ty ? `<span class="tag">${dot(typeColor(ty.id))}${esc(ty.name)}</span>` : '',
       cnt(s) > 1 ? `<span class="tag">連續 ${cnt(s)} 次</span>` : '',
       s.dur === '5m+' ? '<span class="tag red">超過 5 分鐘</span>' : '',
       (s.events || []).includes(ER) ? '<span class="tag red">急診</span>' : '',
@@ -170,13 +190,16 @@ function viewForm(id) {
   const ex = id ? S.seizures.find(s => s.id === id) : null;
   if (id && !ex) return `<div class="empty">找不到這筆紀錄。<br><a href="#log">回到紀錄</a></div>`;
   draft = ex ? JSON.parse(JSON.stringify(ex)) : {
-    id: null, ts: toLocalInput(new Date()), dur: null, aware: null, moves: [], side: null, aura: [],
+    id: null, type: null, ts: toLocalInput(new Date()), dur: null, aware: null, moves: [], side: null, aura: [],
     triggers: [], after: [], events: [], rescue: null, video: null, cluster: 1, note: '',
   };
   return `
   <h1>${ex ? '修改發作紀錄' : '記錄一次發作'}</h1>
   <p class="muted small" style="margin-top:-6px">不確定的可以先跳過，之後再補。家人或目擊者也可以幫忙填。</p>
   <div class="card">
+    ${S.types.length
+      ? chipQ('這次是哪一種發作？', 'type', sortedTypes().map(t => [t.id, t.name]), false, '依你和醫師一起設定的型態選；都不像就先跳過')
+      : `<div class="q"><span class="qt">這次是哪一種發作？</span><div class="qh">還沒設定你的發作型態。<a href="#settings">到「設定」新增</a>，建議回診時請醫師一起設定。</div></div>`}
     <div class="q"><label class="qt" for="f-ts">什麼時候開始？</label><input type="datetime-local" id="f-ts" value="${esc(draft.ts)}"></div>
     ${chipQ('大概多久？', 'dur', OPT.dur, false)}
     <div class="q"><span class="qt">這次連續發作了幾次？</span>
@@ -313,23 +336,43 @@ function tallyBlock(title, rows, unit = '次') {
 function monthBars(start, end, list) {
   const months = [];
   for (let d = new Date(start.getFullYear(), start.getMonth(), 1); d <= end; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) {
-    months.push({ y: d.getFullYear(), m: d.getMonth(), n: 0 });
+    months.push({ y: d.getFullYear(), m: d.getMonth(), n: 0, by: {} });
   }
+  const NONE = '_none';
+  const keyOf = s => (typeOf(s.type) ? s.type : NONE);
   list.forEach(s => {
     const x = new Date(s.ts), it = months.find(o => o.y === x.getFullYear() && o.m === x.getMonth());
-    if (it) it.n += cnt(s);
+    if (!it) return;
+    it.n += cnt(s);
+    it.by[keyOf(s)] = (it.by[keyOf(s)] || 0) + cnt(s);
   });
+  // 疊加順序：最嚴重（最深色）在最底層，未指定型態在最上層
+  const order = [...sortedTypes().map(t => t.id), NONE];
+  const colorOf = k => (k === NONE ? NOTYPE : typeColor(k));
+  const nameOf = k => (k === NONE ? '未指定型態' : typeOf(k).name);
   const max = Math.max(1, ...months.map(o => o.n));
-  const bw = 34, gap = 14, H = 150, top = 22, bottom = 26, left = 8;
+  const bw = 34, gap = 14, H = 160, top = 22, bottom = 26, left = 8;
   const W = left * 2 + months.length * (bw + gap) - gap;
-  let g = `<line x1="0" x2="${W}" y1="${H - bottom}" y2="${H - bottom}" stroke="#d5dde2"/>`;
+  let g = '';
   months.forEach((o, i) => {
-    const x = left + i * (bw + gap), h = (o.n / max) * (H - top - bottom), y = H - bottom - h;
-    g += `<rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="5" fill="#2a9d8f"><title>${o.m + 1} 月：${o.n} 次</title></rect>
-      <text x="${x + bw / 2}" y="${y - 6}" text-anchor="middle" font-size="13" font-weight="700" fill="#1c2830">${o.n}</text>
+    const x = left + i * (bw + gap);
+    let y = H - bottom;
+    for (const k of order) {
+      const v = o.by[k];
+      if (!v) continue;
+      const h = (v / max) * (H - top - bottom);
+      y -= h;
+      g += `<rect x="${x}" y="${y}" width="${bw}" height="${h}" fill="${colorOf(k)}" stroke="#fff" stroke-width="1"><title>${o.m + 1} 月・${esc(nameOf(k))}：${v} 次</title></rect>`;
+    }
+    g += `<text x="${x + bw / 2}" y="${y - 6}" text-anchor="middle" font-size="13" font-weight="700" fill="#1c2830">${o.n}</text>
       <text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle" font-size="12" fill="#5d6b75">${o.m + 1}月</text>`;
   });
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.5)}px" role="img" aria-label="每月發作次數">${g}</svg>`;
+  g += `<line x1="0" x2="${W}" y1="${H - bottom}" y2="${H - bottom}" stroke="#d5dde2"/>`;
+  // 圖例只列這段期間出現過的型態
+  const present = order.filter(k => months.some(o => o.by[k]));
+  const legend = present.length > 1 || (present[0] && present[0] !== NONE)
+    ? `<div class="legend">${present.map(k => `<span><i style="background:${colorOf(k)}"></i>${esc(nameOf(k))}</span>`).join('')}</div>` : '';
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.5)}px" role="img" aria-label="每月發作次數，依型態疊加">${g}</svg>${legend}`;
 }
 function heatmap(start, end, byDay) {
   const s0 = addDays(start, -start.getDay());
@@ -393,13 +436,21 @@ function viewSummary() {
     return [...new Set([...(S.daily[k] || []), ...(S.daily[dkey(addDays(d, -1))] || [])])];
   }));
 
+  // 各型態次數（嚴重的在前）
+  const typeRows = [...sortedTypes(), null].map(t => {
+    const n = list.filter(s => (t ? s.type === t.id : !typeOf(s.type))).reduce((a, s) => a + cnt(s), 0);
+    if (!n || (!t && !S.types.length)) return '';
+    const label = t ? `${esc(t.name)}${t.clin ? `（${esc(t.clin)}）` : ''}` : '未指定型態';
+    return `<div style="padding-left:12px">${dot(t ? typeColor(t.id) : NOTYPE)}${label}</div><div>${n} 次</div>`;
+  }).join('');
   const long5 = list.filter(s => s.dur === '5m+').length;
   const er = list.filter(s => (s.events || []).includes(ER)).length;
   const rescue = list.filter(s => s.rescue === 'yes').length;
   const meds = S.meds.filter(m => m.start < dkey(endX) && (!m.stopped || m.stopped > dkey(start)));
 
   const rows = list.slice().reverse().map(s => {
-    const desc = [lab('aware', s.aware), ...(s.moves || []), s.side && s.side !== '不確定' ? `偏${s.side}` : ''].filter(Boolean).join('、');
+    const ty = typeOf(s.type);
+    const desc = [ty ? `【${ty.name}】` : '', lab('aware', s.aware), ...(s.moves || []), s.side && s.side !== '不確定' ? `偏${s.side}` : ''].filter(Boolean).join('、');
     const extra = [...(s.aura || []).filter(x => x !== '沒有預感').map(x => `預感：${x}`), ...(s.events || []), s.rescue === 'yes' ? '用急救藥' : '', s.note].filter(Boolean).join('；');
     return `<tr><td style="white-space:nowrap">${fmtDT(s.ts)}${cnt(s) > 1 ? `<br><span class="tag">連續 ${cnt(s)} 次</span>` : ''}</td>
       <td style="white-space:nowrap">${esc(lab('dur', s.dur) || '—')}</td><td>${esc(desc || '—')}${extra ? `<div class="small muted">${esc(extra)}</div>` : ''}</td></tr>`;
@@ -415,6 +466,7 @@ function viewSummary() {
     <div class="small muted">期間 ${fmtDate(start)} – ${fmtDate(end)}（${nDays} 天）・產生於 ${fmtDate(new Date())}</div>
     <div class="kv" style="margin-top:12px">
       <div>發作總次數</div><div>${total} 次</div>
+      ${typeRows}
       <div>有發作的天數</div><div>${seizureDays.length} 天</div>
       <div>最長沒有發作</div><div>${longest} 天</div>
       <div>超過 5 分鐘</div><div>${long5} 次</div>
@@ -448,9 +500,50 @@ function viewSummary() {
 }
 
 /* ---------- 設定 ---------- */
+let typeDraft = { id: null, name: '', clin: '', sev: 2 };
+function typesCard() {
+  const rows = sortedTypes().map(t => {
+    const used = S.seizures.filter(s => s.type === t.id).length;
+    return `<div class="row" style="padding:10px 0;border-bottom:1px solid var(--line)">
+      <div class="grow">${dot(typeColor(t.id))}<b>${esc(t.name)}</b>${t.clin ? ` <span class="small muted">（${esc(t.clin)}）</span>` : ''}
+        <div class="small muted">${sevLabel(t.sev)}・已記錄 ${used} 筆</div></div>
+      <button type="button" class="btn" data-act="edit-type" data-id="${t.id}">修改</button>
+      <button type="button" class="btn danger" data-act="del-type" data-id="${t.id}">刪除</button></div>`;
+  }).join('');
+  const presets = TYPE_PRESETS.filter(([n]) => !S.types.some(t => t.name === n));
+  return `<section class="card" id="types-card"><h2>我的發作型態</h2>
+    <p class="small muted" style="margin-top:-4px">建議回診時和醫師一起設定。記錄時點一下是哪一種，回診摘要的長條圖會依型態疊加，愈嚴重的顏色愈深。</p>
+    ${rows || '<p class="muted small">還沒有設定</p>'}
+    <div style="margin-top:14px">
+      ${!typeDraft.id && presets.length ? `<div class="q"><span class="qt small">常見的寫法（點一下帶入）</span><div class="chips">${presets.map(([n, v]) =>
+        `<button type="button" class="chip" data-preset="${esc(n)}" data-sev="${v}">${esc(n)}</button>`).join('')}</div></div>` : ''}
+      <div class="q"><label class="qt" for="t-name">型態名稱（用自己看得懂的話）</label>
+        <input type="text" id="t-name" value="${esc(typeDraft.name)}" placeholder="例如：發呆、嘴巴咂動"></div>
+      <div class="q"><label class="qt" for="t-clin">醫師的寫法（可留空）</label>
+        <input type="text" id="t-clin" value="${esc(typeDraft.clin)}" placeholder="例如：FIAS、FBTC，請醫師填寫"></div>
+      <div class="q"><span class="qt">嚴重程度</span><div class="chips">${SEV.map(([v, l]) =>
+        `<button type="button" class="chip" data-tsev="${v}" aria-pressed="${typeDraft.sev === v}">${l}</button>`).join('')}</div></div>
+      <div class="row">${typeDraft.id ? '<button type="button" class="btn" data-act="cancel-type">取消</button>' : ''}
+        <button type="button" class="btn primary grow" data-act="save-type">${typeDraft.id ? '儲存修改' : '加入這個型態'}</button></div>
+    </div></section>`;
+}
+function readTypeInputs() {
+  typeDraft.name = $('#t-name').value;
+  typeDraft.clin = $('#t-clin').value;
+}
+function saveType() {
+  readTypeInputs();
+  const name = typeDraft.name.trim(), clin = typeDraft.clin.trim();
+  if (!name) { toast('請填型態名稱'); $('#t-name').focus(); return; }
+  if (typeDraft.id) Object.assign(typeOf(typeDraft.id), { name, clin, sev: typeDraft.sev });
+  else S.types.push({ id: uid(), name, clin, sev: typeDraft.sev });
+  typeDraft = { id: null, name: '', clin: '', sev: 2 };
+  if (save()) { toast('已儲存'); render(); $('#types-card').scrollIntoView({ block: 'start' }); }
+}
 function viewSettings() {
   return `
   <h1>設定</h1>
+  ${typesCard()}
   <section class="card"><h2>個人</h2>
     <div class="q"><label class="qt" for="s-nick">稱呼（只會出現在回診摘要上，可留空）</label>
       <input type="text" id="s-nick" value="${esc(S.settings.nickname)}" placeholder="例如：小明"></div>
@@ -487,9 +580,9 @@ function download(name, text, type) {
 }
 function exportCSV() {
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const head = ['開始時間', '長度', '連續次數', '意識', '動作', '偏側', '預感', '可能原因', '發作後', '事件', '急救藥', '錄影', '備註'];
+  const head = ['開始時間', '型態', '醫師的寫法', '長度', '連續次數', '意識', '動作', '偏側', '預感', '可能原因', '發作後', '事件', '急救藥', '錄影', '備註'];
   const lines = [...S.seizures].sort((a, b) => a.ts.localeCompare(b.ts)).map(s => [
-    s.ts.replace('T', ' '), lab('dur', s.dur), cnt(s), lab('aware', s.aware), (s.moves || []).join('、'), s.side || '',
+    s.ts.replace('T', ' '), (typeOf(s.type) || {}).name || '', (typeOf(s.type) || {}).clin || '', lab('dur', s.dur), cnt(s), lab('aware', s.aware), (s.moves || []).join('、'), s.side || '',
     (s.aura || []).join('、'), (s.triggers || []).join('、'), (s.after || []).join('、'), (s.events || []).join('、'),
     lab('yesno', s.rescue), lab('yesno', s.video), s.note,
   ].map(q).join(','));
@@ -535,6 +628,7 @@ function render() {
 }
 window.addEventListener('hashchange', () => {
   if (!location.hash.startsWith('#meds')) medDraft = { id: null, name: '', dose: '', slots: [] };
+  if (!location.hash.startsWith('#settings')) typeDraft = { id: null, name: '', clin: '', sev: 2 };
   render();
   window.scrollTo(0, 0);
 });
@@ -570,6 +664,16 @@ document.addEventListener('click', e => {
     return;
   }
   if (t.dataset.range) { range = Number(t.dataset.range); render(); return; }
+  if (t.dataset.preset) {
+    typeDraft = { id: null, name: t.dataset.preset, clin: $('#t-clin').value, sev: Number(t.dataset.sev) };
+    render(); $('#t-name').scrollIntoView({ block: 'center' });
+    return;
+  }
+  if (t.dataset.tsev) {
+    typeDraft.sev = Number(t.dataset.tsev);
+    $$('[data-tsev]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.tsev) === typeDraft.sev)));
+    return;
+  }
 
   const id = t.dataset.id;
   switch (t.dataset.act) {
@@ -590,6 +694,19 @@ document.addEventListener('click', e => {
         // 今天才新增又停用，視為輸入錯誤直接移除
         if (m.start === dkey(new Date())) S.meds = S.meds.filter(x => x.id !== id);
         else m.stopped = dkey(new Date());
+        save(); render();
+      }
+      break;
+    }
+    case 'save-type': saveType(); break;
+    case 'edit-type': { const ty = typeOf(id); typeDraft = { id, name: ty.name, clin: ty.clin || '', sev: ty.sev }; render(); $('#t-name').scrollIntoView({ block: 'center' }); break; }
+    case 'cancel-type': typeDraft = { id: null, name: '', clin: '', sev: 2 }; render(); break;
+    case 'del-type': {
+      const ty = typeOf(id), used = S.seizures.filter(s => s.type === id).length;
+      const msg = used ? `刪除「${ty.name}」？\n已經有 ${used} 筆紀錄用這個型態，刪除後這些紀錄會變成「未指定型態」（其他內容不變）。` : `刪除「${ty.name}」？`;
+      if (confirm(msg)) {
+        S.types = S.types.filter(x => x.id !== id);
+        S.seizures.forEach(s => { if (s.type === id) s.type = null; });
         save(); render();
       }
       break;
