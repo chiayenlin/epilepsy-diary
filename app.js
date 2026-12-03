@@ -31,6 +31,32 @@ const EXCL = new Set(['沒有預感', '沒有明顯動作', '不確定']);
 // 發作型態：由病人與醫師一起設定，app 不自行判定。嚴重度愈高，圖上顏色愈深
 const SEV = [[3, '嚴重'], [2, '中等'], [1, '輕微']];
 const TYPE_PRESETS = [['只有預感、意識清楚', 1], ['發呆、叫不回應', 2], ['單側抽動', 2], ['全身抽搐', 3]];
+// ILAE 2025 發作分類（Beniczky et al., Epilepsia 2025;66:1804–1823）：給醫師填「醫師的寫法」時挑選
+const ILAE2025 = [
+  ['FPC', 'Focal preserved consciousness seizure'],
+  ['FIC', 'Focal impaired consciousness seizure'],
+  ['FBTC', 'Focal-to-bilateral tonic-clonic seizure'],
+  ['PC', 'Unknown whether focal or generalized – preserved consciousness seizure'],
+  ['IC', 'Unknown whether focal or generalized – impaired consciousness seizure'],
+  ['BTC', 'Unknown whether focal or generalized – bilateral tonic-clonic seizure'],
+  ['TA', 'Typical absence seizure'],
+  ['AA', 'Atypical absence seizure'],
+  ['MA', 'Myoclonic absence seizure'],
+  ['EMA', 'Eyelid myoclonia with / without absence'],
+  ['GTC', 'Generalized tonic-clonic seizure'],
+  ['GM', 'Generalized myoclonic seizure'],
+  ['GC', 'Generalized clonic seizure'],
+  ['GNM', 'Generalized negative myoclonic seizure'],
+  ['GES', 'Generalized epileptic spasms'],
+  ['GT', 'Generalized tonic seizure'],
+  ['GA', 'Generalized atonic seizure'],
+  ['GMA', 'Generalized myoclonic-atonic seizure'],
+];
+// 2017 → 2025 可直接對應的縮寫（impaired awareness 必屬 impaired consciousness）
+const LEGACY_SAFE = [[/\bFIAS\b/g, 'FIC'], [/\bFBTCS\b/g, 'FBTC'], [/\bGTCS\b/g, 'GTC']];
+// 無法直接對應：2017 FAS 若反應受損，在 2025 屬 FIC，須由醫師重新判斷
+const LEGACY_REVIEW = /\b(FAS|FAwS)\b/;
+const ilaeFull = abbr => (ILAE2025.find(([a]) => a === abbr) || [])[1] || '';
 const RAMP = ['#0b3f3b', '#0f766e', '#2a9d8f', '#5fbfb2', '#a8ddd5'];
 const NOTYPE = '#c9d1d6';
 
@@ -76,10 +102,20 @@ function toast(msg) {
 function blank() {
   return { version: 1, types: [], seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: false, lastBackup: null } };
 }
+// 舊資料的 2017 縮寫自動換成 2025（只換可確定對應的），原文留在 clinOld 供查
+function migrateTypes(state) {
+  (state.types || []).forEach(t => {
+    if (!t.clin) return;
+    let c = t.clin;
+    LEGACY_SAFE.forEach(([re, to]) => { c = c.replace(re, to); });
+    if (c !== t.clin) { t.clinOld = t.clinOld || t.clin; t.clin = c; }
+  });
+  return state;
+}
 function load() {
   try {
     const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && s.version === 1) return Object.assign(blank(), s, { settings: Object.assign(blank().settings, s.settings) });
+    if (s && s.version === 1) return migrateTypes(Object.assign(blank(), s, { settings: Object.assign(blank().settings, s.settings) }));
   } catch (e) { /* 讀不到就用空白資料 */ }
   return blank();
 }
@@ -568,6 +604,12 @@ function viewSummary() {
 
   <section class="card"><h2>每次發作明細</h2>${rows ? `<table><tr><th>時間</th><th>長度</th><th>樣子</th></tr>${rows}</table>` : '<p class="muted small">這段期間沒有發作紀錄</p>'}</section>
 
+  ${(() => {
+    // 摘要裡用到的 ILAE 2025 縮寫，附上全名，方便其他醫師閱讀
+    const used = [...new Set(S.types.filter(t => list.some(s => s.type === t.id))
+      .flatMap(t => (t.clin || '').split(/[^A-Za-z]+/)).filter(a => ilaeFull(a)))];
+    return used.length ? `<p class="small muted">發作型態縮寫依 ILAE 2025 分類：${used.map(a => `${a} = ${esc(ilaeFull(a))}`).join('；')}。</p>` : '';
+  })()}
   <p class="small muted">本摘要由病人或家屬自行記錄，僅供就診時參考，不是醫療診斷。</p>
   <div class="row no-print"><button type="button" class="btn primary grow" data-act="print">列印 / 存成 PDF</button></div>`;
 }
@@ -579,7 +621,8 @@ function typesCard() {
     const used = S.seizures.filter(s => s.type === t.id).length;
     return `<div class="row" style="padding:10px 0;border-bottom:1px solid var(--line)">
       <div class="grow">${dot(typeColor(t.id))}<b>${esc(t.name)}</b>${t.clin ? ` <span class="small muted">（${esc(t.clin)}）</span>` : ''}
-        <div class="small muted">${sevLabel(t.sev)}・已記錄 ${used} 筆</div></div>
+        <div class="small muted">${sevLabel(t.sev)}・已記錄 ${used} 筆${t.clinOld ? `・原為 ${esc(t.clinOld)}，已更新為 ILAE 2025 用語` : ''}</div>
+        ${LEGACY_REVIEW.test(t.clin || '') ? `<div class="small" style="color:var(--warn-ink)">「${esc(t.clin)}」是 2017 年的分類用語，請醫師依 ILAE 2025 重新判斷是 FPC 或 FIC</div>` : ''}</div>
       <button type="button" class="btn" data-act="edit-type" data-id="${t.id}">修改</button>
       <button type="button" class="btn danger" data-act="del-type" data-id="${t.id}">刪除</button></div>`;
   }).join('');
@@ -593,7 +636,9 @@ function typesCard() {
       <div class="q"><label class="qt" for="t-name">型態名稱（用自己看得懂的話）</label>
         <input type="text" id="t-name" value="${esc(typeDraft.name)}" placeholder="例如：發呆、嘴巴咂動"></div>
       <div class="q"><label class="qt" for="t-clin">醫師的寫法（可留空）</label>
-        <input type="text" id="t-clin" value="${esc(typeDraft.clin)}" placeholder="例如：FIAS、FBTC，請醫師填寫"></div>
+        <div class="qh">請醫師依 ILAE 2025 分類填寫，點欄位可從清單挑選</div>
+        <input type="text" id="t-clin" list="ilae2025" autocomplete="off" autocapitalize="characters" value="${esc(typeDraft.clin)}" placeholder="例如：FIC、FBTC">
+        <datalist id="ilae2025">${ILAE2025.map(([a, f]) => `<option value="${a}" label="${esc(f)}">${esc(f)}</option>`).join('')}</datalist></div>
       <div class="q"><span class="qt">嚴重程度</span><div class="chips">${SEV.map(([v, l]) =>
         `<button type="button" class="chip" data-tsev="${v}" aria-pressed="${typeDraft.sev === v}">${l}</button>`).join('')}</div></div>
       <div class="row">${typeDraft.id ? '<button type="button" class="btn" data-act="cancel-type">取消</button>' : ''}
@@ -608,7 +653,11 @@ function saveType() {
   readTypeInputs();
   const name = typeDraft.name.trim(), clin = typeDraft.clin.trim();
   if (!name) { toast('請填型態名稱'); $('#t-name').focus(); return; }
-  if (typeDraft.id) Object.assign(typeOf(typeDraft.id), { name, clin, sev: typeDraft.sev });
+  if (typeDraft.id) {
+    const t = typeOf(typeDraft.id);
+    if (t.clin !== clin) delete t.clinOld; // 醫師親自改過，就不再顯示自動轉換的註記
+    Object.assign(t, { name, clin, sev: typeDraft.sev });
+  }
   else S.types.push({ id: uid(), name, clin, sev: typeDraft.sev });
   typeDraft = { id: null, name: '', clin: '', sev: 2 };
   if (save()) { toast('已儲存'); render(); $('#types-card').scrollIntoView({ block: 'start' }); }
@@ -690,7 +739,7 @@ function importJSON(file) {
       const d = JSON.parse(r.result);
       if (!d || d.version !== 1 || !Array.isArray(d.seizures)) throw new Error('格式不符');
       if (!confirm(`備份檔有 ${d.seizures.length} 筆發作紀錄。\n還原會取代目前手機上的資料，確定嗎？`)) return;
-      S = Object.assign(blank(), d, { settings: Object.assign(blank().settings, d.settings, { agreed: true }) });
+      S = migrateTypes(Object.assign(blank(), d, { settings: Object.assign(blank().settings, d.settings, { agreed: true }) }));
       if (save()) { toast('已還原'); render(); }
     } catch (e) { toast('這不是有效的備份檔'); }
   };

@@ -52,8 +52,8 @@ const sz = (daysAgo, type, cluster = 1, hour = 9) => ({
 });
 const TYPES = [
   { id: 'A', name: '全身抽搐', clin: 'FBTC', sev: 3 },
-  { id: 'B', name: '發呆、叫不回應', clin: 'FIAS', sev: 2 },
-  { id: 'C', name: '只有預感', clin: 'FAS', sev: 1 },
+  { id: 'B', name: '發呆、叫不回應', clin: 'FIC', sev: 2 },
+  { id: 'C', name: '只有預感', clin: 'FPC', sev: 1 },
 ];
 
 function assert(c, msg) { if (!c) throw new Error(msg); }
@@ -143,6 +143,53 @@ test('刪除已使用的型態：紀錄保留、改成未指定型態', async ()
   eq(data().types.length, 0, '型態沒刪掉');
   eq(data().seizures.length, 1, '紀錄不該被刪');
   eq(data().seizures[0].type, null, '紀錄的型態沒清掉');
+});
+
+test('醫師寫法的選單是 ILAE 2025 用語（有 FIC、沒有 FIAS）', async () => {
+  await boot('#settings', base());
+  const opts = [...D.querySelectorAll('#ilae2025 option')].map(o => o.value);
+  eq(opts.length, 18, 'ILAE 2025 選項數（focal 3＋unknown 3＋generalized 12）');
+  ['FPC', 'FIC', 'FBTC', 'GTC', 'TA', 'GNM'].forEach(a => assert(opts.includes(a), `選單缺 ${a}`));
+  ['FIAS', 'FAS', 'FBTCS', 'GTCS'].forEach(a => assert(!opts.includes(a), `選單不該有 2017 用語 ${a}`));
+  eq(q('#t-clin').getAttribute('list'), 'ilae2025', '欄位沒接上選單');
+  assert(q('#t-clin').placeholder.includes('FIC'), '提示文字應改用 FIC');
+  eq(D.querySelector('#ilae2025 option[value="FIC"]').textContent, 'Focal impaired consciousness seizure', 'FIC 全名');
+});
+
+test('舊資料的 FIAS／FBTCS 自動更新為 FIC／FBTC，並註記原用語', async () => {
+  const s = base();
+  s.types = [{ id: 'X', name: '發呆', clin: 'FIAS', sev: 2 }, { id: 'Y', name: '大發作', clin: 'FBTCS（右側起始）', sev: 3 }];
+  await boot('#settings', s);
+  const card = q('#types-card').textContent;
+  assert(card.includes('（FIC）') && card.includes('原為 FIAS'), '畫面沒顯示 FIC 與原用語');
+  assert(card.includes('（FBTC（右側起始））'), 'FBTCS 應換成 FBTC 並保留其他文字');
+  await click('記錄月經'); // 任一次存檔後，新用語應寫入資料
+  eq(data().types.map(t => t.clin), ['FIC', 'FBTC（右側起始）'], '存回的用語');
+  eq(data().types[0].clinOld, 'FIAS', '應保留原用語');
+});
+
+test('舊的 FAS 不自動轉換，提醒醫師判斷 FPC 或 FIC', async () => {
+  const s = base(); s.types = [{ id: 'Z', name: '預感', clin: 'FAS', sev: 1 }];
+  await boot('#settings', s);
+  const card = q('#types-card').textContent;
+  assert(card.includes('請醫師依 ILAE 2025 重新判斷是 FPC 或 FIC'), '沒有提醒');
+  await click('記錄月經');
+  eq(data().types[0].clin, 'FAS', 'FAS 不該被自動改掉');
+  // 醫師改成 FPC 後提醒消失
+  await click('修改');
+  q('#t-clin').value = 'FPC';
+  await click('儲存修改');
+  assert(!q('#types-card').textContent.includes('重新判斷'), '改成 FPC 後提醒應消失');
+  eq(data().types[0].clin, 'FPC', '修改後的用語');
+});
+
+test('回診摘要附上用到的 ILAE 2025 縮寫全名', async () => {
+  await boot('#summary', summaryScenario());
+  const txt = q('main').textContent;
+  assert(txt.includes('依 ILAE 2025 分類'), '沒有縮寫說明');
+  ['FBTC = Focal-to-bilateral tonic-clonic seizure', 'FIC = Focal impaired consciousness seizure', 'FPC = Focal preserved consciousness seizure']
+    .forEach(x => assert(txt.includes(x), `缺「${x}」`));
+  assert(!txt.includes('GTC ='), '沒用到的縮寫不該列出');
 });
 
 test('吃藥頁：新增藥物（含開始日期與服藥時間）', async () => {
@@ -290,8 +337,8 @@ test('回診摘要：總次數、各型態次數、天數、漏藥統計', async
   await boot('#summary', summaryScenario());
   eq(kv('發作總次數'), '7 次', '總次數');
   eq(kv('全身抽搐（FBTC）'), '1 次', 'FBTC 次數');
-  eq(kv('發呆、叫不回應（FIAS）'), '1 次', 'FIAS 次數');
-  eq(kv('只有預感（FAS）'), '4 次', 'FAS 次數（含連續 3 次）');
+  eq(kv('發呆、叫不回應（FIC）'), '1 次', 'FIC 次數');
+  eq(kv('只有預感（FPC）'), '4 次', 'FPC 次數（含連續 3 次）');
   eq(kv('未指定型態'), '1 次', '未指定型態次數');
   eq(kv('有發作的天數'), '4 天', '有發作的天數');
   eq(kv('服藥打勾率'), '98%', '打勾率（61/62）');
