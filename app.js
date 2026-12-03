@@ -374,12 +374,25 @@ function monthBars(start, end, list) {
     ? `<div class="legend">${present.map(k => `<span><i style="background:${colorOf(k)}"></i>${esc(nameOf(k))}</span>`).join('')}</div>` : '';
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.5)}px" role="img" aria-label="每月發作次數，依型態疊加">${g}</svg>${legend}`;
 }
-function heatmap(start, end, byDay) {
+function heatmap(start, end, list) {
   const s0 = addDays(start, -start.getDay());
   const weeks = Math.ceil((Math.round((end - s0) / 864e5) + 1) / 7);
   const c = 13, gp = 3, left = 20, top = 18;
   const W = left + weeks * (c + gp) + 14, H = top + 7 * (c + gp);
-  const col = n => n === 0 ? '#eef2f4' : n === 1 ? '#9ed8d0' : n === 2 ? '#2a9d8f' : '#0b5b55';
+  const EMPTY = '#eef2f4', NONE = '_none';
+  // 每天：總次數＋當天最嚴重的型態（排序愈前愈嚴重，未指定型態最後）
+  const rank = [...sortedTypes().map(t => t.id), NONE];
+  const keyOf = s => (typeOf(s.type) ? s.type : NONE);
+  const days = {};
+  list.forEach(s => {
+    const k = dkey(new Date(s.ts)), d = days[k] = days[k] || { n: 0, worst: NONE, names: [] };
+    d.n += cnt(s);
+    if (rank.indexOf(keyOf(s)) < rank.indexOf(d.worst)) d.worst = keyOf(s);
+    d.names.push(typeOf(s.type) ? typeOf(s.type).name : '未指定型態');
+  });
+  const colorOf = k => (k === NONE ? NOTYPE : typeColor(k));
+  // 深色格子配白字，淺色格子配深字
+  const ink = hex => { const v = parseInt(hex.slice(1), 16); return (0.299 * (v >> 16) + 0.587 * ((v >> 8) & 255) + 0.114 * (v & 255)) < 150 ? '#fff' : '#1c2830'; };
   let g = '', lastW = -9;
   ['一', '三', '五'].forEach((t, i) => { g += `<text x="0" y="${top + (i * 2 + 1) * (c + gp) + 11}" font-size="11" fill="#5d6b75">${t}</text>`; });
   for (let w = 0; w < weeks; w++) {
@@ -396,12 +409,20 @@ function heatmap(start, end, byDay) {
     for (let r = 0; r < 7; r++) {
       const d = addDays(s0, w * 7 + r);
       if (d < start || d > end) continue;
-      const n = byDay[dkey(d)] || 0;
-      g += `<rect x="${left + w * (c + gp)}" y="${top + r * (c + gp)}" width="${c}" height="${c}" rx="3" fill="${col(n)}"><title>${fmtDate(d)}：${n} 次</title></rect>`;
+      const day = days[dkey(d)], x = left + w * (c + gp), y = top + r * (c + gp);
+      const fill = day ? colorOf(day.worst) : EMPTY;
+      const tip = day ? `${fmtDate(d)}：${day.n} 次（${[...new Set(day.names)].join('、')}）` : `${fmtDate(d)}：沒有發作`;
+      g += `<rect x="${x}" y="${y}" width="${c}" height="${c}" rx="3" fill="${fill}"><title>${esc(tip)}</title></rect>`;
+      if (day && day.n > 1) {
+        g += `<text x="${x + c / 2}" y="${y + 10}" text-anchor="middle" font-size="9" font-weight="700" fill="${ink(fill)}" pointer-events="none">${day.n > 9 ? '9+' : day.n}</text>`;
+      }
     }
   }
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.6)}px" role="img" aria-label="每日發作月曆">${g}</svg>
-    <div class="legend"><span><i style="background:#eef2f4"></i>沒有</span><span><i style="background:#9ed8d0"></i>1 次</span><span><i style="background:#2a9d8f"></i>2 次</span><span><i style="background:#0b5b55"></i>3 次以上</span></div>`;
+  const present = rank.filter(k => Object.values(days).some(d => d.worst === k));
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" style="max-width:${Math.round(W * 1.6)}px" role="img" aria-label="每日發作月曆，依當天最嚴重的型態上色">${g}</svg>
+    <div class="legend"><span><i style="background:${EMPTY}"></i>沒有發作</span>${present.map(k =>
+      `<span><i style="background:${colorOf(k)}"></i>${esc(k === NONE ? '未指定型態' : typeOf(k).name)}</span>`).join('')}</div>
+    <p class="small muted" style="margin:6px 0 0">一天有多種發作時，顯示最嚴重的那一種；格子裡的數字是當天次數（2 次以上才標）。</p>`;
 }
 function viewSummary() {
   const end = sod(new Date());
@@ -478,7 +499,7 @@ function viewSummary() {
   </section>
 
   <section class="card"><h2>每月次數</h2>${monthBars(start, end, list)}</section>
-  <section class="card"><h2>每日月曆</h2>${heatmap(start, end, byDay)}</section>
+  <section class="card"><h2>每日月曆</h2>${heatmap(start, end, list)}</section>
 
   ${list.length ? `<section class="card"><h2>常見的樣子與誘因</h2>
     ${tallyBlock('意識', tally(list.map(s => lab('aware', s.aware))))}
