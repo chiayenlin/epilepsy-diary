@@ -5,7 +5,10 @@
  *       只做「記錄與整理」，不做偵測、診斷、預測或用藥建議。
  */
 
-const KEY = 'epdiary.v1';
+// 網址帶 ?test 時改用獨立的測試資料區，自動測試不會碰到正式紀錄
+const TEST_MODE = new URLSearchParams(location.search).has('test');
+const KEY = TEST_MODE ? 'epdiary.v1.test' : 'epdiary.v1';
+const BACKUP_REMIND_DAYS = 30;
 const SLOTS = ['早上', '中午', '晚上', '睡前'];
 const ER = '叫救護車 / 急診';
 
@@ -71,7 +74,7 @@ function toast(msg) {
 
 /* ---------- 儲存 ---------- */
 function blank() {
-  return { version: 1, types: [], seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: false } };
+  return { version: 1, types: [], seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: false, lastBackup: null } };
 }
 function load() {
   try {
@@ -84,6 +87,52 @@ let S = load();
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); return true; }
   catch (e) { toast('儲存失敗：瀏覽器空間不足或被限制'); return false; }
+}
+
+/* ---------- 防止資料被瀏覽器清掉 ---------- */
+// 請瀏覽器把這個網站的資料標成「長期保存」（不保證每支手機都同意）
+async function requestPersist() {
+  try {
+    if (navigator.storage && navigator.storage.persist && !(await navigator.storage.persisted())) {
+      await navigator.storage.persist();
+    }
+  } catch (e) { /* 不支援就略過 */ }
+}
+async function persistStatus() {
+  try {
+    if (!navigator.storage || !navigator.storage.persisted) return 'unknown';
+    return (await navigator.storage.persisted()) ? 'yes' : 'no';
+  } catch (e) { return 'unknown'; }
+}
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function daysSinceBackup() {
+  const b = S.settings.lastBackup;
+  return b ? Math.floor((sod(new Date()) - sod(parseKey(b))) / 864e5) : null;
+}
+function needBackup() {
+  if (!S.seizures.length) return false;
+  const d = daysSinceBackup();
+  return d === null || d >= BACKUP_REMIND_DAYS;
+}
+// 備份：手機上優先用「分享」，可以直接存到雲端硬碟、檔案 app 或傳給自己；不支援再改成下載
+async function backup() {
+  const name = `癲癇日記備份_${dkey(new Date())}.json`;
+  const text = JSON.stringify(S, null, 2);
+  let done = false;
+  try {
+    const file = new File([text], name, { type: 'application/json' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: '癲癇日記備份' });
+      done = true;
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return; // 使用者自己取消分享
+  }
+  if (!done) download(name, text, 'application/json');
+  S.settings.lastBackup = dkey(new Date());
+  save();
+  toast('已備份');
+  render();
 }
 
 /* ---------- 吃藥相關計算 ---------- */
@@ -139,6 +188,9 @@ function viewHome() {
     <div class="stat"><div class="num">${since === null ? '—' : since}</div><div class="lbl">${since === null ? '還沒有發作紀錄' : '距離上次發作（天）'}</div></div>
     <div class="stat"><div class="num">${c30}</div><div class="lbl">最近 30 天發作次數</div></div>
   </div>
+  ${needBackup() ? `<section class="card tip" id="backup-remind"><h2>記得備份你的紀錄</h2>
+    <p class="small" style="margin:-4px 0 10px">${daysSinceBackup() === null ? '你還沒有備份過。' : `距離上次備份已經 ${daysSinceBackup()} 天。`}紀錄只存在這支手機，清除瀏覽器資料或換手機就會不見。</p>
+    <button type="button" class="btn primary block" data-act="backup">現在備份</button></section>` : ''}
   <section class="card"><h2>今天的藥</h2>${doseList(today)}</section>
   <section class="card"><h2>今天的狀況</h2>
     <p class="small muted" style="margin:-4px 0 10px">有的話點一下，回診時比較看得出和發作的關係</p>${dailyChips(today)}</section>
@@ -253,7 +305,7 @@ function saveSeizure() {
     draft.id = uid();
     S.seizures.push(draft);
   }
-  if (save()) { toast('已儲存'); location.hash = '#log'; }
+  if (save()) { toast('已儲存'); requestPersist(); location.hash = '#log'; }
 }
 
 /* ---------- 吃藥 ---------- */
@@ -572,8 +624,29 @@ function viewSettings() {
       <div class="qh">打開後，首頁「今天的狀況」會多一個「月經來潮」，可以看出發作和週期的關係</div>
       <div class="chips"><button type="button" class="chip" data-act="menses" aria-pressed="${S.settings.menses}">記錄月經</button></div></div>
   </section>
+  <section class="card" id="protect-card"><h2>保護你的資料</h2>
+    <p class="small" style="margin-top:-4px">紀錄只存在這支手機的瀏覽器裡，不在任何伺服器上。以下情況資料會不見，請特別注意：</p>
+    <ul class="small" style="margin:0 0 10px;padding-left:22px">
+      <li><b>清除瀏覽器資料</b>：例如 iPhone「設定 › Safari › 清除瀏覽紀錄和網站資料」，或 Chrome「清除瀏覽資料」勾選「Cookie 和網站資料」</li>
+      <li><b>用無痕模式</b>開啟：關掉視窗就全部消失</li>
+      <li><b>換手機、重灌</b>：新手機要用備份檔還原</li>
+      <li><b>很久沒打開</b>：iPhone 的 Safari 可能自動清掉久未使用網站的資料</li>
+    </ul>
+    <p class="small" style="margin:0 0 6px"><b>建議做法</b></p>
+    <ul class="small" style="margin:0 0 10px;padding-left:22px">
+      <li>加到手機主畫面，從主畫面的圖示打開（iPhone：Safari 分享 › 加入主畫面；Android：Chrome 選單 › 安裝應用程式）</li>
+      <li>每個月備份一次，存到自己的雲端硬碟、檔案 app，或傳給自己的 LINE Keep；超過 ${BACKUP_REMIND_DAYS} 天沒備份，首頁會提醒</li>
+      <li>回診前印出回診摘要，紙本也是一份紀錄</li>
+    </ul>
+    <div class="kv small" style="margin-bottom:12px">
+      <div>從主畫面開啟</div><div id="st-standalone">${isStandalone() ? '是' : '否'}</div>
+      <div>瀏覽器同意長期保存</div><div id="st-persist">檢查中…</div>
+      <div>上次備份</div><div id="st-backup">${S.settings.lastBackup ? S.settings.lastBackup.replace(/-/g, '/') : '還沒備份過'}</div>
+    </div>
+    <button type="button" class="btn primary block" data-act="backup">現在備份</button>
+  </section>
   <section class="card"><h2>備份與匯出</h2>
-    <p class="small muted" style="margin-top:-4px">資料只存在這支手機的瀏覽器裡。換手機、清除瀏覽器資料之前，請先備份。</p>
+    <p class="small muted" style="margin-top:-4px">備份檔可以在新手機用「從備份檔還原」放回去。Excel 表格是給醫師或自己整理用，無法還原。</p>
     <div class="row">
       <button type="button" class="btn grow" data-act="export-json">下載備份檔</button>
       <button type="button" class="btn grow" data-act="export-csv">匯出 Excel 用表格</button>
@@ -634,6 +707,7 @@ function welcome() {
     <p>用來記錄每次發作的樣子、吃藥情形，回診時一鍵整理給醫師看。</p>
     <p class="small"><b>資料只存在這支手機</b>，不會上傳，也不需要註冊。</p>
     <p class="small">這是記錄工具，不會判斷發作類型、不會預測發作，也不提供醫療建議。緊急狀況請打 119。</p>
+    <p class="small"><b>為了不讓紀錄不見</b>：請把這個網頁加到手機主畫面、不要用無痕模式，並且每個月備份一次。詳細說明在「設定」頁。</p>
     <button type="button" class="btn primary block" data-act="agree">我了解，開始使用</button></div>`;
   document.body.appendChild(el);
 }
@@ -646,6 +720,12 @@ function render() {
   main.innerHTML = (name === 'new' || name === 'edit') ? viewForm(name === 'edit' ? arg : null) : (views[name] || viewHome)();
   const navKey = name === 'edit' ? 'log' : name === 'new' ? 'home' : (views[name] ? name : 'home');
   $$('.nav a').forEach(a => a.classList.toggle('on', a.dataset.v === navKey));
+  if (name === 'settings') {
+    persistStatus().then(s => {
+      const el = $('#st-persist');
+      if (el) el.textContent = s === 'yes' ? '是' : s === 'no' ? '否（請加到主畫面並定期備份）' : '無法確認';
+    });
+  }
 }
 window.addEventListener('hashchange', () => {
   if (!location.hash.startsWith('#meds')) medDraft = { id: null, name: '', dose: '', slots: [] };
@@ -735,14 +815,18 @@ document.addEventListener('click', e => {
     case 'resume-med': { const m = S.meds.find(x => x.id === id); m.stopped = null; save(); render(); break; }
     case 'print': window.print(); break;
     case 'menses': S.settings.menses = !S.settings.menses; save(); t.setAttribute('aria-pressed', String(S.settings.menses)); break;
-    case 'export-json': download(`癲癇日記備份_${dkey(new Date())}.json`, JSON.stringify(S, null, 2), 'application/json'); break;
+    case 'backup': backup(); break;
+    case 'export-json':
+      download(`癲癇日記備份_${dkey(new Date())}.json`, JSON.stringify(S, null, 2), 'application/json');
+      S.settings.lastBackup = dkey(new Date()); save(); toast('已下載備份檔'); render();
+      break;
     case 'export-csv': exportCSV(); break;
     case 'wipe':
       if (confirm('確定要刪除這支手機上的全部紀錄嗎？') && confirm('再確認一次：刪除後無法復原。建議先下載備份檔。')) {
         S = blank(); S.settings.agreed = true; save(); toast('已全部刪除'); location.hash = '#home'; render();
       }
       break;
-    case 'agree': S.settings.agreed = true; save(); t.closest('.overlay').remove(); break;
+    case 'agree': S.settings.agreed = true; save(); t.closest('.overlay').remove(); requestPersist(); break;
   }
 });
 document.addEventListener('change', e => {

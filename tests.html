@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>癲癇日記 自動測試</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; padding: 16px; background: #fff; color: #1c2830; font: 16px/1.5 system-ui, -apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .note { color: #5d6b75; font-size: 14px; margin: 0 0 12px; }
+  button { font: inherit; min-height: 48px; padding: 8px 20px; border-radius: 12px; border: 0; background: #0f766e; color: #fff; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  #summary { font-size: 20px; font-weight: 800; margin: 14px 0 8px; }
+  #summary.ok { color: #0f766e; } #summary.bad { color: #b42318; }
+  ol { padding-left: 24px; margin: 0 0 16px; }
+  li { margin: 4px 0; }
+  li.pass::marker { color: #0f766e; } li.fail { color: #b42318; }
+  .err { display: block; font-size: 14px; }
+  .wrap { border: 1px solid #e3e8ec; border-radius: 12px; overflow: hidden; width: 375px; max-width: 100%; }
+  iframe { width: 375px; height: 640px; border: 0; display: block; }
+</style>
+</head>
+<body>
+<h1>癲癇日記・自動測試</h1>
+<p class="note">測試使用獨立的測試資料區，不會讀取或改動手機上的正式紀錄；跑完會自動清掉測試資料。</p>
+<button id="run" type="button">開始測試</button>
+<div id="summary"></div>
+<ol id="results"></ol>
+<div class="wrap"><iframe id="app" title="受測的癲癇日記"></iframe></div>
+
+<script>
+'use strict';
+const TK = 'epdiary.v1.test', REAL = 'epdiary.v1';
+const frame = document.getElementById('app');
+let W, D, downloads, errors, confirmAnswer = true;
+
+/* ---------- 工具 ---------- */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const pad = n => String(n).padStart(2, '0');
+const dk = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today0 = () => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
+const ago = n => { const d = today0(); d.setDate(d.getDate() - n); return d; };
+const slash = d => `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+const data = () => JSON.parse(localStorage.getItem(TK) || 'null');
+const base = () => ({ version: 1, types: [], seizures: [], meds: [], doses: {}, daily: {}, settings: { nickname: '', menses: false, agreed: true, lastBackup: null } });
+let sid = 0;
+const sz = (daysAgo, type, cluster = 1, hour = 9) => ({
+  id: 'sz' + (++sid), type, ts: `${dk(ago(daysAgo))}T${pad(hour)}:00`, dur: '<1m', aware: null, moves: [], side: null,
+  aura: [], triggers: [], after: [], events: [], rescue: null, video: null, cluster, note: '',
+});
+const TYPES = [
+  { id: 'A', name: '全身抽搐', clin: 'FBTC', sev: 3 },
+  { id: 'B', name: '發呆、叫不回應', clin: 'FIAS', sev: 2 },
+  { id: 'C', name: '只有預感', clin: 'FAS', sev: 1 },
+];
+
+function assert(c, msg) { if (!c) throw new Error(msg); }
+function eq(a, b, msg) {
+  if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}：預期 ${JSON.stringify(b)}，實際 ${JSON.stringify(a)}`);
+}
+
+// 重新載入受測頁（每個測試都從乾淨狀態開始）
+async function boot(hash = '#home', seed) {
+  if (seed === null) localStorage.removeItem(TK);
+  else if (seed) localStorage.setItem(TK, JSON.stringify(seed));
+  await new Promise(r => { frame.onload = r; frame.src = `index.html?test=1&r=${Math.random()}${hash}`; });
+  W = frame.contentWindow; D = W.document;
+  downloads = [];
+  confirmAnswer = true;
+  W.confirm = () => confirmAnswer;
+  W.print = () => {};
+  W.addEventListener('error', e => errors.push(e.message));
+  W.addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+  // 下載與分享改成記錄下來，不真的跳出視窗
+  W.URL.createObjectURL = blob => { downloads.push({ blob }); return 'blob:test'; };
+  W.URL.revokeObjectURL = () => {};
+  W.HTMLAnchorElement.prototype.click = function () { const d = downloads[downloads.length - 1]; if (d) d.name = this.download; };
+  try { Object.defineProperty(W.navigator, 'canShare', { value: () => false, configurable: true }); } catch (e) {}
+  await sleep(40);
+}
+async function go(hash) { W.location.hash = hash; await sleep(60); }
+function q(sel) { const e = D.querySelector(sel); assert(e, `畫面上找不到 ${sel}`); return e; }
+function byText(text, sel = 'button, a, label') {
+  const e = [...D.querySelectorAll(sel)].find(x => x.textContent.trim() === text);
+  assert(e, `畫面上找不到「${text}」`);
+  return e;
+}
+function chip(group, label) {
+  const e = [...D.querySelectorAll(`[data-chip="${group}"]`)].find(x => x.textContent.trim() === label);
+  assert(e, `找不到選項 ${group}「${label}」`);
+  return e;
+}
+async function click(target) { (typeof target === 'string' ? byText(target) : target).click(); await sleep(40); }
+function setVal(sel, v) { const e = q(sel); e.value = v; e.dispatchEvent(new W.Event('change', { bubbles: true })); }
+const toastText = () => q('#toast').textContent;
+function kv(label) {
+  const cells = [...D.querySelectorAll('.kv > div')];
+  const i = cells.findIndex(c => c.textContent.trim() === label);
+  assert(i >= 0, `摘要找不到「${label}」`);
+  return cells[i + 1].textContent.trim();
+}
+const lum = hex => { const v = parseInt(hex.slice(1), 16); return 0.299 * (v >> 16) + 0.587 * ((v >> 8) & 255) + 0.114 * (v & 255); };
+
+/* ---------- 測試案例 ---------- */
+const T = [];
+const test = (name, fn) => T.push({ name, fn });
+
+test('第一次開啟會出現說明，按「我了解」後不再出現', async () => {
+  await boot('#home', null);
+  assert(D.querySelector('.overlay'), '沒有出現首次使用說明');
+  await click('我了解，開始使用');
+  assert(!D.querySelector('.overlay'), '說明沒有關掉');
+  eq(data().settings.agreed, true, '同意狀態沒存下來');
+  await boot('#home');
+  assert(!D.querySelector('.overlay'), '重新開啟後說明又出現');
+});
+
+test('設定頁：用常見寫法新增型態，填醫師寫法 FBTC', async () => {
+  await boot('#settings', base());
+  await click(q('[data-preset="全身抽搐"]'));
+  eq(q('#t-name').value, '全身抽搐', '型態名稱沒帶入');
+  eq(q('[data-tsev="3"]').getAttribute('aria-pressed'), 'true', '嚴重度沒自動選「嚴重」');
+  q('#t-clin').value = 'FBTC';
+  await click('加入這個型態');
+  const t = data().types;
+  eq(t.length, 1, '型態數');
+  eq([t[0].name, t[0].clin, t[0].sev], ['全身抽搐', 'FBTC', 3], '型態內容');
+});
+
+test('型態名稱空白時不會存檔', async () => {
+  await boot('#settings', base());
+  await click('加入這個型態');
+  eq(data().types.length, 0, '型態數');
+  assert(toastText().includes('請填型態名稱'), '沒有提示要填名稱');
+});
+
+test('刪除已使用的型態：紀錄保留、改成未指定型態', async () => {
+  const s = base(); s.types = [TYPES[0]]; s.seizures = [sz(3, 'A')];
+  await boot('#settings', s);
+  await click('刪除');
+  eq(data().types.length, 0, '型態沒刪掉');
+  eq(data().seizures.length, 1, '紀錄不該被刪');
+  eq(data().seizures[0].type, null, '紀錄的型態沒清掉');
+});
+
+test('吃藥頁：新增藥物（含開始日期與服藥時間）', async () => {
+  await boot('#meds', base());
+  q('#m-name').value = 'Keppra';
+  q('#m-dose').value = '500 mg';
+  q('#m-start').value = dk(ago(10));
+  await click(q('[data-slot="早上"]'));
+  await click(q('[data-slot="晚上"]'));
+  await click('加入');
+  const m = data().meds;
+  eq(m.length, 1, '藥物數');
+  eq([m[0].name, m[0].dose, m[0].slots, m[0].start], ['Keppra', '500 mg', ['早上', '晚上'], dk(ago(10))], '藥物內容');
+});
+
+test('沒選服藥時間不會存檔', async () => {
+  await boot('#meds', base());
+  q('#m-name').value = 'Keppra';
+  await click('加入');
+  eq(data().meds.length, 0, '藥物數');
+  assert(toastText().includes('請選什麼時候吃'), '沒有提示');
+});
+
+const MED = () => ({ id: 'M', name: 'Keppra', dose: '500 mg', slots: ['早上', '晚上'], start: dk(ago(10)), stopped: null });
+
+test('首頁打勾吃藥，再點一次取消', async () => {
+  const s = base(); s.meds = [MED()];
+  await boot('#home', s);
+  const doses = D.querySelectorAll('[data-dose]');
+  eq(doses.length, 2, '今天的藥應有 2 格');
+  await click(doses[0]);
+  eq(data().doses[dk(ago(0))], { 'M|早上': true }, '打勾沒存下來');
+  eq(doses[0].getAttribute('aria-pressed'), 'true', '畫面沒打勾');
+  await click(doses[0]);
+  eq(data().doses[dk(ago(0))], {}, '取消打勾沒存下來');
+});
+
+test('吃藥頁可以補記前幾天', async () => {
+  const s = base(); s.meds = [MED()];
+  await boot('#meds', s);
+  setVal('#m-date', dk(ago(2)));
+  await sleep(40);
+  const b = q('[data-dose="M|晚上"]');
+  eq(b.dataset.date, dk(ago(2)), '打勾格的日期');
+  await click(b);
+  eq(data().doses[dk(ago(2))], { 'M|晚上': true }, '補記沒存下來');
+});
+
+test('停用藥物後不再出現在今天的清單，但保留在已停用', async () => {
+  const s = base(); s.meds = [MED()];
+  await boot('#meds', s);
+  await click('停用');
+  eq(data().meds[0].stopped, dk(ago(0)), '停用日期');
+  await go('#home');
+  eq(D.querySelectorAll('[data-dose]').length, 0, '停用後今天不該有打勾格');
+});
+
+test('記錄一次發作：型態、時間長度、動作、連續次數、備註', async () => {
+  const s = base(); s.types = TYPES;
+  await boot('#new', s);
+  const typeChips = [...D.querySelectorAll('[data-chip="type"]')].map(x => x.textContent.trim());
+  eq(typeChips, ['全身抽搐', '發呆、叫不回應', '只有預感'], '型態選項應依嚴重度排序');
+  await click(chip('type', '全身抽搐'));
+  await click(chip('dur', '2–5 分鐘'));
+  await click(chip('aware', '叫不回應 / 完全不記得'));
+  await click(chip('moves', '單側手腳抽動'));
+  await click(chip('side', '右邊'));
+  await click(q('[data-act="plus"]'));
+  await click(q('[data-act="plus"]'));
+  q('#f-note').value = '在吃早餐時';
+  await click('儲存');
+  const x = data().seizures;
+  eq(x.length, 1, '紀錄數');
+  eq([x[0].type, x[0].dur, x[0].aware, x[0].moves, x[0].side, x[0].cluster, x[0].note],
+    ['A', '2-5m', 'lost', ['單側手腳抽動'], '右邊', 3, '在吃早餐時'], '紀錄內容');
+  eq(W.location.hash, '#log', '存檔後應回到紀錄列表');
+  const entry = q('.entry').textContent;
+  assert(entry.includes('全身抽搐') && entry.includes('連續 3 次'), '列表沒顯示型態或連續次數');
+});
+
+test('單選題再點一次會取消；「沒有預感」與其他預感互斥', async () => {
+  await boot('#new', base());
+  await click(chip('dur', '1–2 分鐘'));
+  await click(chip('dur', '1–2 分鐘'));
+  eq(chip('dur', '1–2 分鐘').getAttribute('aria-pressed'), 'false', '再點一次應取消');
+  await click(chip('aura', '胃往上衝'));
+  await click(chip('aura', '聞到怪味'));
+  await click(chip('aura', '沒有預感'));
+  const on = () => [...D.querySelectorAll('[data-chip="aura"][aria-pressed="true"]')].map(x => x.textContent.trim());
+  eq(on(), ['沒有預感'], '選「沒有預感」應清掉其他');
+  await click(chip('aura', '頭暈'));
+  eq(on(), ['頭暈'], '選其他預感應清掉「沒有預感」');
+});
+
+test('發作時間晚於現在會被擋下', async () => {
+  await boot('#new', base());
+  q('#f-ts').value = `${dk(ago(-3))}T10:00`;
+  await click('儲存');
+  eq(data().seizures.length, 0, '不該存檔');
+  assert(toastText().includes('比現在還晚'), '沒有提示');
+});
+
+test('修改紀錄後再刪除', async () => {
+  const s = base(); s.seizures = [sz(2, null)];
+  const id = s.seizures[0].id;
+  await boot(`#edit/${id}`, s);
+  await click(chip('dur', '超過 5 分鐘'));
+  await click('儲存');
+  eq(data().seizures[0].dur, '5m+', '修改沒存下來');
+  eq(data().seizures.length, 1, '修改不應新增紀錄');
+  await boot(`#edit/${id}`);
+  confirmAnswer = false;
+  await click('刪除這筆紀錄');
+  eq(data().seizures.length, 1, '按取消不應刪除');
+  confirmAnswer = true;
+  await click('刪除這筆紀錄');
+  eq(data().seizures.length, 0, '刪除失敗');
+});
+
+test('今天的狀況與月經記錄開關', async () => {
+  await boot('#home', base());
+  assert(![...D.querySelectorAll('[data-daily]')].some(x => x.dataset.daily === '月經來潮'), '預設不該有月經選項');
+  await click(q('[data-daily="睡不好"]'));
+  eq(data().daily[dk(ago(0))], ['睡不好'], '狀況沒存下來');
+  await click(q('[data-daily="睡不好"]'));
+  eq(data().daily[dk(ago(0))], undefined, '取消後應清空');
+  await go('#settings');
+  await click('記錄月經');
+  eq(data().settings.menses, true, '月經開關');
+  await go('#home');
+  assert(D.querySelector('[data-daily="月經來潮"]'), '打開後首頁應出現月經選項');
+});
+
+// 回診摘要用的固定情境
+function summaryScenario() {
+  const s = base(); s.types = TYPES;
+  s.seizures = [sz(5, 'C', 1, 8), sz(5, 'A', 1, 14), sz(9, 'C', 3), sz(20, 'B'), sz(40, null)];
+  s.meds = [{ id: 'M', name: 'Keppra', dose: '500 mg', slots: ['早上', '晚上'], start: dk(ago(30)), stopped: null }];
+  for (let i = 0; i <= 30; i++) s.doses[dk(ago(i))] = { 'M|早上': true, 'M|晚上': true };
+  delete s.doses[dk(ago(5))]['M|晚上'];
+  return s;
+}
+
+test('回診摘要：總次數、各型態次數、天數、漏藥統計', async () => {
+  await boot('#summary', summaryScenario());
+  eq(kv('發作總次數'), '7 次', '總次數');
+  eq(kv('全身抽搐（FBTC）'), '1 次', 'FBTC 次數');
+  eq(kv('發呆、叫不回應（FIAS）'), '1 次', 'FIAS 次數');
+  eq(kv('只有預感（FAS）'), '4 次', 'FAS 次數（含連續 3 次）');
+  eq(kv('未指定型態'), '1 次', '未指定型態次數');
+  eq(kv('有發作的天數'), '4 天', '有發作的天數');
+  eq(kv('服藥打勾率'), '98%', '打勾率（61/62）');
+  eq(kv('發作當天或前一天有漏藥'), '1 / 4 天', '漏藥統計');
+});
+
+test('回診摘要：最長沒有發作的天數（逐日獨立計算比對）', async () => {
+  await boot('#summary', summaryScenario());
+  const end = today0(), start = new Date(end.getFullYear(), end.getMonth() - 3, end.getDate() + 1);
+  const hit = new Set(summaryScenario().seizures.map(s => s.ts.slice(0, 10)));
+  let run = 0, best = 0;
+  for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
+    if (hit.has(dk(d))) run = 0; else best = Math.max(best, ++run);
+  }
+  eq(kv('最長沒有發作'), `${best} 天`, '最長沒有發作');
+});
+
+test('每月長條圖：依型態疊加，最嚴重在最底層、顏色最深', async () => {
+  await boot('#summary', summaryScenario());
+  const cA = W.typeColor('A'), cB = W.typeColor('B'), cC = W.typeColor('C'), cN = '#c9d1d6';
+  assert(lum(cA) < lum(cB) && lum(cB) < lum(cC), `顏色應由深到淺：${cA} ${cB} ${cC}`);
+  const order = [cA, cB, cC, cN];
+  const bars = D.querySelectorAll('svg.chart')[0];
+  const cols = {};
+  bars.querySelectorAll('rect').forEach(r => (cols[r.getAttribute('x')] = cols[r.getAttribute('x')] || []).push(r));
+  let stacked = 0;
+  for (const rects of Object.values(cols)) {
+    const fills = rects.map(r => r.getAttribute('fill')), ys = rects.map(r => +r.getAttribute('y'));
+    const idx = fills.map(f => order.indexOf(f));
+    assert(idx.every((v, i) => v >= 0 && (i === 0 || v > idx[i - 1])), `疊加順序不對：${fills.join(' ')}`);
+    assert(ys.every((v, i) => i === 0 || v < ys[i - 1]), '嚴重的應在下方');
+    if (rects.length > 1) stacked++;
+  }
+  assert(Object.values(cols).flat().length >= 4, '長條數量不足');
+  const total = [...bars.querySelectorAll('title')].reduce((a, t) => a + Number((t.textContent.match(/(\d+) 次/) || [0, 0])[1]), 0);
+  eq(total, 7, '各段加總應等於總次數');
+  const legend = [...D.querySelectorAll('.legend')][0].textContent;
+  ['全身抽搐', '發呆、叫不回應', '只有預感', '未指定型態'].forEach(n => assert(legend.includes(n), `圖例缺「${n}」`));
+});
+
+test('每日月曆：同一天多種型態顯示最嚴重的，2 次以上標數字', async () => {
+  await boot('#summary', summaryScenario());
+  const cal = D.querySelectorAll('svg.chart')[1];
+  const cell = d => [...cal.querySelectorAll('rect')].find(r => r.querySelector('title').textContent.startsWith(slash(d)));
+  const num = r => (r.nextElementSibling && r.nextElementSibling.tagName === 'text') ? r.nextElementSibling.textContent : null;
+  const mixed = cell(ago(5)), triple = cell(ago(9)), none = cell(ago(1)), untyped = cell(ago(40));
+  eq(mixed.getAttribute('fill'), W.typeColor('A'), '預感＋全身抽搐那天應顯示全身抽搐的顏色');
+  eq(num(mixed), '2', '那天應標 2');
+  eq(triple.getAttribute('fill'), W.typeColor('C'), '預感 3 次那天的顏色');
+  eq(num(triple), '3', '那天應標 3');
+  eq(num(cell(ago(20))), null, '只有 1 次不標數字');
+  eq(untyped.getAttribute('fill'), '#c9d1d6', '未指定型態應為灰色');
+  eq(none.getAttribute('fill'), '#eef2f4', '沒發作的日子應為底色');
+});
+
+test('切換統計期間（近 1 個月）只算期間內的紀錄', async () => {
+  await boot('#summary', summaryScenario());
+  await click('近 1 個月');
+  eq(kv('發作總次數'), '6 次', '近 1 個月總次數（不含 40 天前那次）');
+});
+
+test('匯出 Excel 用表格：有 BOM、欄位含型態與醫師寫法', async () => {
+  await boot('#settings', summaryScenario());
+  await click('匯出 Excel 用表格');
+  const d = downloads[downloads.length - 1];
+  assert(d && d.name.endsWith('.csv'), '沒有下載 CSV');
+  const bytes = new Uint8Array(await d.blob.arrayBuffer());
+  eq([...bytes.slice(0, 3)], [0xEF, 0xBB, 0xBF], 'CSV 開頭應有 BOM（Excel 才不會亂碼）');
+  const text = await d.blob.text();
+  const lines = text.replace(/^﻿/, '').trim().split('\r\n');
+  assert(lines[0].includes('"型態"') && lines[0].includes('"醫師的寫法"'), '表頭缺型態欄');
+  eq(lines.length, 6, '表格行數（表頭＋5 筆）');
+  assert(text.includes('"全身抽搐","FBTC"'), '內容缺型態對應');
+});
+
+test('備份 → 全部刪除 → 從備份檔還原，資料完整回來', async () => {
+  await boot('#settings', summaryScenario());
+  await click('下載備份檔');
+  const d = downloads[downloads.length - 1];
+  assert(d && d.name.endsWith('.json'), '沒有下載備份檔');
+  eq(data().settings.lastBackup, dk(ago(0)), '應記下備份日期');
+  const json = await d.blob.text();
+  await click('刪除這支手機上的全部紀錄');
+  eq(data().seizures.length, 0, '刪除失敗');
+  await go('#settings');
+  W.importJSON(new W.File([json], 'backup.json', { type: 'application/json' }));
+  await sleep(200);
+  const r = data();
+  eq([r.seizures.length, r.types.length, r.meds.length], [5, 3, 1], '還原後的筆數');
+  eq(r.doses[dk(ago(3))], { 'M|早上': true, 'M|晚上': true }, '服藥紀錄應一併還原');
+});
+
+test('不是備份檔的檔案不會被還原', async () => {
+  const s = summaryScenario();
+  await boot('#settings', s);
+  W.importJSON(new W.File(['{"hello":1}'], 'x.json'));
+  await sleep(200);
+  eq(data().seizures.length, 5, '原資料不應被覆蓋');
+  assert(toastText().includes('不是有效的備份檔'), '沒有提示');
+});
+
+test('備份提醒：沒備份過或超過 30 天會提醒，最近備份過不提醒', async () => {
+  const s = summaryScenario();
+  await boot('#home', s);
+  assert(D.querySelector('#backup-remind'), '沒備份過應提醒');
+  s.settings.lastBackup = dk(ago(40));
+  await boot('#home', s);
+  assert(q('#backup-remind').textContent.includes('40 天'), '應顯示距上次備份 40 天');
+  s.settings.lastBackup = dk(ago(3));
+  await boot('#home', s);
+  assert(!D.querySelector('#backup-remind'), '3 天前備份過不該提醒');
+  await boot('#home', base());
+  assert(!D.querySelector('#backup-remind'), '還沒有任何紀錄時不該提醒');
+});
+
+test('按「現在備份」（不支援分享時改下載）後提醒消失', async () => {
+  await boot('#home', summaryScenario());
+  await click(q('#backup-remind [data-act="backup"]'));
+  await sleep(100);
+  const d = downloads[downloads.length - 1];
+  assert(d && d.name.endsWith('.json'), '應下載備份檔');
+  eq(data().settings.lastBackup, dk(ago(0)), '備份日期');
+  assert(!D.querySelector('#backup-remind'), '提醒應消失');
+});
+
+test('設定頁顯示資料保護說明與保存狀態', async () => {
+  await boot('#settings', base());
+  const card = q('#protect-card').textContent;
+  ['清除瀏覽器資料', '無痕模式', '換手機', '加到手機主畫面'].forEach(k => assert(card.includes(k), `說明缺「${k}」`));
+  await sleep(150);
+  assert(q('#st-persist').textContent !== '檢查中…', '保存狀態沒有更新');
+});
+
+test('手機空間不足（無法儲存）時會提示，不會當掉', async () => {
+  await boot('#new', base());
+  const orig = W.Storage.prototype.setItem;
+  W.Storage.prototype.setItem = () => { throw new W.DOMException('full', 'QuotaExceededError'); };
+  await click('儲存');
+  W.Storage.prototype.setItem = orig;
+  assert(toastText().includes('儲存失敗'), '沒有顯示儲存失敗');
+  eq(W.location.hash, '#new', '存檔失敗應留在表單');
+});
+
+test('手機寬度（375px）每一頁都不會左右滑動', async () => {
+  await boot('#home', summaryScenario());
+  const bad = [];
+  for (const h of ['#home', '#log', '#new', '#meds', '#summary', '#settings']) {
+    await go(h);
+    if (D.documentElement.scrollWidth > W.innerWidth) bad.push(`${h}（${D.documentElement.scrollWidth}px）`);
+  }
+  eq(bad, [], '會左右滑動的頁面');
+});
+
+/* ---------- 執行 ---------- */
+async function runAll() {
+  const btn = document.getElementById('run'), list = document.getElementById('results'), sum = document.getElementById('summary');
+  btn.disabled = true; list.innerHTML = ''; sum.textContent = '測試中…'; sum.className = '';
+  const realBefore = localStorage.getItem(REAL);
+  errors = [];
+  const results = [];
+  for (const t of T) {
+    const li = document.createElement('li');
+    li.textContent = t.name;
+    list.appendChild(li);
+    try { await t.fn(); li.className = 'pass'; li.textContent = '✓ ' + t.name; results.push({ name: t.name, ok: true }); }
+    catch (e) {
+      li.className = 'fail'; li.textContent = '✗ ' + t.name;
+      const m = document.createElement('span'); m.className = 'err'; m.textContent = e.message; li.appendChild(m);
+      results.push({ name: t.name, ok: false, error: e.message });
+    }
+  }
+  // 最後兩項整體檢查
+  const extra = [
+    ['過程中沒有程式錯誤', errors.length === 0, errors.join('；')],
+    ['正式紀錄完全沒被動到', localStorage.getItem(REAL) === realBefore, '正式資料區有變動'],
+  ];
+  for (const [name, ok, msg] of extra) {
+    const li = document.createElement('li');
+    li.className = ok ? 'pass' : 'fail';
+    li.textContent = (ok ? '✓ ' : '✗ ') + name;
+    if (!ok) { const m = document.createElement('span'); m.className = 'err'; m.textContent = msg; li.appendChild(m); }
+    list.appendChild(li);
+    results.push({ name, ok, error: ok ? undefined : msg });
+  }
+  localStorage.removeItem(TK);
+  const pass = results.filter(r => r.ok).length;
+  sum.textContent = `通過 ${pass} / ${results.length}`;
+  sum.className = pass === results.length ? 'ok' : 'bad';
+  btn.disabled = false;
+  window.__results = results;
+  return results;
+}
+document.getElementById('run').addEventListener('click', runAll);
+if (new URLSearchParams(location.search).has('auto')) runAll();
+</script>
+</body>
+</html>
