@@ -175,6 +175,32 @@ async function backup() {
   render();
 }
 
+/* ---------- 內建瀏覽器（Messenger、LINE、Instagram…）偵測 ---------- */
+// 這些 App 內建的瀏覽器資料和 Safari／Chrome 分開存、容易被清掉，版面也常出問題
+function inAppBrowser(ua = navigator.userAgent) {
+  if (/MicroMessenger/i.test(ua)) return '微信';
+  if (/\bLine\//i.test(ua)) return 'LINE';
+  if (/Instagram/i.test(ua)) return 'Instagram';
+  if (/FBAN|FBAV|FB_IAB|FBIOS|FB4A|Messenger/i.test(ua)) return 'Messenger／Facebook';
+  return null;
+}
+function showInAppNotice() {
+  const app = inAppBrowser(), el = $('#iab');
+  if (!app || !el) return;
+  let closed = false;
+  try { closed = sessionStorage.getItem('iab-closed') === '1'; } catch (e) {}
+  if (closed) return;
+  const lineUrl = `${location.pathname}?openExternalBrowser=1${location.hash}`;
+  el.innerHTML = `<h2>請改用 Safari 或 Chrome 開啟</h2>
+    <p>你現在是在 <b>${esc(app)}</b> 裡面的瀏覽器。這裡存的紀錄和 Safari／Chrome 是分開的，關掉或更新 App 時可能會不見，畫面也可能顯示不完整。</p>
+    <p>做法：點畫面右上或右下角的「⋯」，選「在 Safari 中開啟」或「以瀏覽器開啟」，然後加到主畫面。</p>
+    <div class="row">
+      ${app === 'LINE' ? `<a class="btn primary grow" href="${esc(lineUrl)}">用外部瀏覽器開啟</a>` : '<button type="button" class="btn primary grow" data-act="copy-url">複製網址</button>'}
+      <button type="button" class="btn grow" data-act="iab-close">先繼續用</button>
+    </div>`;
+  el.hidden = false;
+}
+
 /* ---------- 吃藥相關計算 ---------- */
 function medActiveOn(m, k) {
   return m.start <= k && (!m.stopped || k < m.stopped);
@@ -367,7 +393,7 @@ function viewMeds() {
     </div>`;
   // 最近 7 天打卡狀況
   const days = Array.from({ length: 7 }, (_, i) => addDays(sod(new Date()), i - 6));
-  const week = active.length ? `<div style="overflow-x:auto"><table style="font-size:14px"><tr><th></th>${days.map(d => `<th style="text-align:center;padding:6px 2px">${WD[d.getDay()]}<br>${d.getDate()}</th>`).join('')}</tr>
+  const week = active.length ? `<div class="table-wrap"><table style="font-size:14px"><tr><th></th>${days.map(d => `<th style="text-align:center;padding:6px 2px">${WD[d.getDay()]}<br>${d.getDate()}</th>`).join('')}</tr>
     ${active.map(m => `<tr><td>${esc(m.name)}</td>${days.map(d => {
       const dk = dkey(d);
       if (!medActiveOn(m, dk)) return '<td style="text-align:center" class="muted">·</td>';
@@ -608,11 +634,11 @@ function viewSummary() {
     ${tallyBlock('發作後', tally(list.map(s => s.after)))}
   </section>` : ''}
 
-  <section class="card"><h2>這段期間的藥物</h2>${meds.length ? `<table><tr><th>藥名</th><th>劑量</th><th>時間</th><th>期間</th></tr>
-    ${meds.map(m => `<tr><td>${esc(m.name)}</td><td>${esc(m.dose)}</td><td>${m.slots.join('、')}</td><td class="small">${m.start.replace(/-/g, '/')} 起${m.stopped ? `<br>${m.stopped.replace(/-/g, '/')} 停` : ''}</td></tr>`).join('')}</table>`
+  <section class="card"><h2>這段期間的藥物</h2>${meds.length ? `<div class="table-wrap"><table><tr><th>藥名</th><th>劑量</th><th>時間</th><th>期間</th></tr>
+    ${meds.map(m => `<tr><td>${esc(m.name)}</td><td>${esc(m.dose)}</td><td>${m.slots.join('、')}</td><td class="small">${m.start.replace(/-/g, '/')} 起${m.stopped ? `<br>${m.stopped.replace(/-/g, '/')} 停` : ''}</td></tr>`).join('')}</table></div>`
     : '<p class="muted small">沒有藥物紀錄</p>'}</section>
 
-  <section class="card"><h2>每次發作明細</h2>${rows ? `<table><tr><th>時間</th><th>長度</th><th>樣子</th></tr>${rows}</table>` : '<p class="muted small">這段期間沒有發作紀錄</p>'}</section>
+  <section class="card"><h2>每次發作明細</h2>${rows ? `<div class="table-wrap"><table><tr><th>時間</th><th>長度</th><th>樣子</th></tr>${rows}</table></div>` : '<p class="muted small">這段期間沒有發作紀錄</p>'}</section>
 
   ${(() => {
     // 摘要裡用到的 ILAE 2025 縮寫，附上全名，方便其他醫師閱讀
@@ -875,6 +901,17 @@ document.addEventListener('click', e => {
     case 'print': window.print(); break;
     case 'menses': S.settings.menses = !S.settings.menses; save(); t.setAttribute('aria-pressed', String(S.settings.menses)); break;
     case 'backup': backup(); break;
+    case 'copy-url': {
+      const url = location.origin + location.pathname;
+      const done = () => toast('已複製網址，請貼到 Safari 或 Chrome');
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(done, () => toast(url));
+      else toast(url);
+      break;
+    }
+    case 'iab-close':
+      try { sessionStorage.setItem('iab-closed', '1'); } catch (e) {}
+      $('#iab').hidden = true;
+      break;
     case 'export-json':
       download(`癲癇日記備份_${dkey(new Date())}.json`, JSON.stringify(S, null, 2), 'application/json');
       S.settings.lastBackup = dkey(new Date()); save(); toast('已下載備份檔'); render();
@@ -899,6 +936,7 @@ document.addEventListener('change', e => {
 });
 
 render();
+showInAppNotice();
 welcome();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});

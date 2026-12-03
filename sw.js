@@ -1,5 +1,5 @@
 // Service worker：網路優先，離線時改用快取，讓 app 沒網路也能開
-const CACHE = 'epdiary-shell-v1';
+const CACHE = 'epdiary-shell-v2';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './icon.svg', './manifest.webmanifest'];
 
 self.addEventListener('install', e => {
@@ -16,8 +16,10 @@ self.addEventListener('activate', e => {
 
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
+  // 同網站的檔案一律向伺服器確認有沒有新版（cache: 'no-cache'），避免更新後手機還在用舊檔
+  const sameOrigin = new URL(e.request.url).origin === self.location.origin;
   e.respondWith(
-    fetch(e.request)
+    fetch(sameOrigin ? new Request(e.request, { cache: 'no-cache' }) : e.request)
       .then(res => {
         const copy = res.clone();
         caches.open(CACHE).then(c => c.put(e.request, copy));

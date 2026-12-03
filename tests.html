@@ -513,14 +513,72 @@ test('手機空間不足（無法儲存）時會提示，不會當掉', async ()
   eq(W.location.hash, '#new', '存檔失敗應留在表單');
 });
 
-test('手機寬度（375px）每一頁都不會左右滑動', async () => {
-  await boot('#home', summaryScenario());
+test('各種手機寬度（320–430px）每一頁都不超出畫面，底部選單 5 格都看得到', async () => {
   const bad = [];
-  for (const h of ['#home', '#log', '#new', '#meds', '#summary', '#settings']) {
-    await go(h);
-    if (D.documentElement.scrollWidth > W.innerWidth) bad.push(`${h}（${D.documentElement.scrollWidth}px）`);
-  }
-  eq(bad, [], '會左右滑動的頁面');
+  try {
+    for (const w of [320, 360, 375, 390, 430]) {
+      frame.style.width = w + 'px';
+      await boot('#home', summaryScenario());
+      for (const h of ['#home', '#log', '#new', '#meds', '#summary', '#settings']) {
+        await go(h);
+        const vw = W.innerWidth;
+        if (D.documentElement.scrollWidth > vw) bad.push(`${w}px ${h} 頁面寬 ${D.documentElement.scrollWidth}`);
+        // 除了可左右捲動的表格區，任何元素都不能超出畫面
+        const over = [...D.querySelectorAll('main *, .nav, .topbar')].find(e => {
+          if (e.closest('.table-wrap')) return false;
+          const r = e.getBoundingClientRect(); return r.width > 0 && r.right > vw + 1;
+        });
+        if (over) bad.push(`${w}px ${h} <${over.tagName.toLowerCase()} class="${over.className}"> 超出`);
+        const links = [...D.querySelectorAll('.nav a')];
+        if (links.length !== 5 || links.some(a => a.getBoundingClientRect().right > vw + 1)) bad.push(`${w}px ${h} 底部選單不完整`);
+      }
+    }
+  } finally { frame.style.width = '375px'; }
+  eq(bad, [], '超出畫面的地方');
+});
+
+test('防溢出設定沒有破壞頂部與「儲存」列的固定效果', async () => {
+  await boot('#new', base());
+  const html = W.getComputedStyle(D.documentElement).overflowX, body = W.getComputedStyle(D.body);
+  assert(['clip', 'hidden'].includes(html), `html 應禁止橫向溢出，實際 ${html}`);
+  assert(body.overflowY === 'visible', `body 不能變成捲動容器（overflow-y=${body.overflowY}），否則 sticky 失效`);
+  W.scrollTo(0, 600); await sleep(60);
+  eq(Math.round(q('.topbar').getBoundingClientRect().top), 0, '往下捲後頂部列應固定在最上方');
+  W.scrollTo(0, 0);
+});
+
+test('辨識 Messenger／LINE／Instagram 內建瀏覽器，一般 Safari／Chrome 不誤判', async () => {
+  await boot('#home', base());
+  const ios = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
+  const cases = [
+    [`${ios} [FBAN/MessengerForiOS;FBAV/458.0.0.36.108;FBBV/123;FBDV/iPhone15,2;FBMD/iPhone;FBSN/iOS;FBSV/17.5]`, 'Messenger／Facebook'],
+    [`${ios} [FBAN/FBIOS;FBAV/470.0.0.41.97]`, 'Messenger／Facebook'],
+    [`${ios} Safari Line/14.10.0`, 'LINE'],
+    [`${ios} Instagram 330.0.3.12.235 (iPhone15,2; iOS 17_5; zh_TW)`, 'Instagram'],
+    [`${ios} Version/17.5 Safari/604.1`, null],
+    [`${ios} CriOS/125.0.6422.80 Mobile/15E148 Safari/604.1`, null],
+    ['Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Mobile Safari/537.36', null],
+  ];
+  cases.forEach(([ua, want]) => eq(W.inAppBrowser(ua), want, `UA 判斷（${ua.slice(-40)}）`));
+  assert(q('#iab').hidden, '一般瀏覽器不該顯示提醒');
+});
+
+test('在內建瀏覽器中顯示改用 Safari 的提醒，LINE 有外部開啟按鈕', async () => {
+  await boot('#home', base());
+  W.inAppBrowser = () => 'Messenger／Facebook';
+  W.showInAppNotice();
+  const box = q('#iab');
+  assert(!box.hidden && box.textContent.includes('請改用 Safari 或 Chrome 開啟'), '提醒沒出現');
+  assert(box.textContent.includes('分開'), '應說明資料是分開存的');
+  assert(box.querySelector('[data-act="copy-url"]'), 'Messenger 應有「複製網址」');
+  await click('先繼續用');
+  assert(box.hidden, '按「先繼續用」應收起');
+  W.sessionStorage.removeItem('iab-closed');
+  W.inAppBrowser = () => 'LINE';
+  W.showInAppNotice();
+  const a = byText('用外部瀏覽器開啟', 'a');
+  assert(a.getAttribute('href').includes('openExternalBrowser=1'), 'LINE 外部開啟連結');
+  W.sessionStorage.removeItem('iab-closed');
 });
 
 /* ---------- 執行 ---------- */
