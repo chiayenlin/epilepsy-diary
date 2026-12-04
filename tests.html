@@ -18,8 +18,11 @@
   li { margin: 4px 0; }
   li.pass::marker { color: #0f766e; } li.fail { color: #b42318; }
   .err { display: block; font-size: 14px; }
-  .wrap { border: 1px solid #e3e8ec; border-radius: 12px; overflow: hidden; width: 375px; max-width: 100%; }
+  /* 預覽框：iOS 的 iframe 不能自己捲動，所以外框可左右滑，避免整頁被撐寬 */
+  .wrap { border: 1px solid #e3e8ec; border-radius: 12px; overflow: auto; -webkit-overflow-scrolling: touch; width: 375px; max-width: 100%; }
   iframe { width: 375px; height: 640px; border: 0; display: block; }
+  .preview-h { font-size: 14px; color: #5d6b75; margin: 16px 0 6px; }
+  html, body { max-width: 100%; overflow-x: hidden; }
 </style>
 </head>
 <body>
@@ -28,6 +31,7 @@
 <button id="run" type="button">開始測試</button>
 <div id="summary"></div>
 <ol id="results"></ol>
+<p class="preview-h">下方是測試時自動操作的預覽畫面（不是 app 本身）。手機上這個框可能顯示不完整，屬正常現象；要看 app 請直接開首頁網址。</p>
 <div class="wrap"><iframe id="app" title="受測的癲癇日記"></iframe></div>
 
 <script>
